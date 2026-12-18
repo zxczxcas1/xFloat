@@ -1,0 +1,559 @@
+{
+  "extName": {
+    "message": "xFloat",
+    "description": "Extension name"
+  },
+  "extDescription": {
+    "message": "Passwords from your YubiKey: filled into the page, auto sign-out when the key is removed",
+    "description": "Extension description in the store and in about:addons"
+  },
+  "fill": {
+    "message": "Fill",
+    "description": "Button: fill the login form with this record"
+  },
+  "copy": {
+    "message": "Copy",
+    "description": "Button: copy the secret"
+  },
+  "totpCode": {
+    "message": "2FA code",
+    "description": "Button: get the 2FA code"
+  },
+  "genPassword": {
+    "message": "Generate password",
+    "description": "Button: generate a new password"
+  },
+  "failed": {
+    "message": "didn't work",
+    "description": "Generic failure when the service gave no reason"
+  },
+  "bridgeNoAnswer": {
+    "message": "the browser bridge is not responding",
+    "description": "Error: native messaging host is silent"
+  },
+  "clickToolbarIcon": {
+    "message": "click the xFloat icon in the browser toolbar",
+    "description": "Hint when the popup cannot be opened programmatically"
+  },
+  "vaultLocked": {
+    "message": "The Vault is locked",
+    "description": "State: the Vault is locked"
+  },
+  "unlockVault": {
+    "message": "Unlock the Vault",
+    "description": "Button: unlock the Vault"
+  },
+  "noLogin": {
+    "message": "no login",
+    "description": "Placeholder when a record has no login"
+  },
+  "tierCritShort": {
+    "message": "crit",
+    "description": "Short badge for a critical record"
+  },
+  "stNoHost": {
+    "message": "browser bridge not installed — agent install-browser",
+    "description": "Status: native messaging host is not installed"
+  },
+  "stDaemonDown": {
+    "message": "the service is not running",
+    "description": "Status: the xFloat service is down"
+  },
+  "stUnlocked": {
+    "message": "Vault unlocked · $COUNT$",
+    "description": "Status: Vault unlocked, number of records",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "stNoKey": {
+    "message": "key not inserted",
+    "description": "Status: no hardware key"
+  },
+  "stLocked": {
+    "message": "locked",
+    "description": "Status: Vault locked"
+  },
+  "unlockHint": {
+    "message": "The PIN goes into a system dialog, not the browser",
+    "description": "Hint under the unlock button"
+  },
+  "noKeyHint": {
+    "message": "insert your key — the Vault will open here",
+    "description": "Hint when the key is not inserted"
+  },
+  "sitesNoAccess": {
+    "message": "No access to sites — the extension can't see which page is open, so autofill doesn't work.",
+    "description": "Warning: host permission is missing"
+  },
+  "sitesGrant": {
+    "message": "Allow access to sites",
+    "description": "Button: request host permission"
+  },
+  "backTitle": {
+    "message": "Back to where you were signed out",
+    "description": "Heading: tabs closed by auto sign-out"
+  },
+  "backAll": {
+    "message": "Reopen all",
+    "description": "Button: reopen all tabs"
+  },
+  "backClear": {
+    "message": "Dismiss all",
+    "description": "Button: clear the list"
+  },
+  "backGo": {
+    "message": "Go back",
+    "description": "Button: reopen this tab"
+  },
+  "backDrop": {
+    "message": "Remove from the list",
+    "description": "Tooltip: remove one row"
+  },
+  "hereTitle": {
+    "message": "For this site",
+    "description": "Heading: records for the open site"
+  },
+  "nearTitle": {
+    "message": "Nearby addresses",
+    "description": "Heading: records on related subdomains"
+  },
+  "allTitle": {
+    "message": "All records",
+    "description": "Heading: all records"
+  },
+  "searchPlaceholder": {
+    "message": "Search by name, login, address",
+    "description": "Search field placeholder"
+  },
+  "nothingFound": {
+    "message": "nothing found",
+    "description": "Search returned nothing"
+  },
+  "allMore": {
+    "message": "showing $SHOWN$ of $TOTAL$ — refine the search",
+    "description": "Too many search results",
+    "placeholders": {
+      "shown": {
+        "content": "$1"
+      },
+      "total": {
+        "content": "$2"
+      }
+    }
+  },
+  "noRecordsFor": {
+    "message": "no records for $HOST$",
+    "description": "No records for this site",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "notASitePage": {
+    "message": "this is not a website",
+    "description": "The active tab is not a web page"
+  },
+  "listFailed": {
+    "message": "the record list did not arrive: $REASON$",
+    "description": "The record list failed to load",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "whyLine": {
+    "message": "autofill: $WHY$",
+    "description": "What autofill did on this tab",
+    "placeholders": {
+      "why": {
+        "content": "$1"
+      }
+    }
+  },
+  "tierNormal": {
+    "message": "normal",
+    "description": "Tooltip: normal record"
+  },
+  "tierCritTouch": {
+    "message": "critical: PIN and a key touch every time",
+    "description": "Tooltip: critical record, key with a touch button"
+  },
+  "tierCritChannel": {
+    "message": "critical: PIN and a confirmation from a second device every time",
+    "description": "Tooltip: critical record, confirm on another device"
+  },
+  "tierCritTotp": {
+    "message": "critical: PIN and a presence code from the authenticator every time",
+    "description": "Tooltip: critical record, presence code"
+  },
+  "tierCritNone": {
+    "message": "critical: PIN every time. There is no way to confirm presence — on this device it is protected like a normal one",
+    "description": "Tooltip: critical record, device has no presence check"
+  },
+  "tierCritPin": {
+    "message": "critical: PIN every time",
+    "description": "Tooltip: critical record, unknown presence method"
+  },
+  "rowPinNote": {
+    "message": "PIN in a system dialog, then a key touch",
+    "description": "Note while waiting for PIN of a critical record"
+  },
+  "copiedClears": {
+    "message": "copied — the clipboard clears in 25 s",
+    "description": "Secret copied by the service"
+  },
+  "totpDone": {
+    "message": "code $CODE$ · copied · $LEFT$ s left",
+    "description": "2FA code copied",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      },
+      "left": {
+        "content": "$2"
+      }
+    }
+  },
+  "primaryUnset": {
+    "message": "primary for this site — unset",
+    "description": "Button: unset primary record"
+  },
+  "primarySet": {
+    "message": "make primary",
+    "description": "Button: make this record primary for the site"
+  },
+  "optsTitle": {
+    "message": "Settings",
+    "description": "Settings section"
+  },
+  "optsAllOff": {
+    "message": "all off",
+    "description": "Settings summary: nothing enabled"
+  },
+  "optAutofill": {
+    "message": "Autofill on page load",
+    "description": "Checkbox"
+  },
+  "optAutofillHint": {
+    "message": "The login is filled in by itself. The password only for a normal record: a critical one asks for the PIN and a touch every time, and that can't be asked on every page without you.",
+    "description": "Checkbox hint"
+  },
+  "optAutologin": {
+    "message": "Auto sign-in — submit the form",
+    "description": "Checkbox"
+  },
+  "optAutologinHint": {
+    "message": "Only when the password was filled in automatically, and only over https or on your own network.",
+    "description": "Checkbox hint"
+  },
+  "optAutologout": {
+    "message": "Auto sign-out when the key is removed",
+    "description": "Checkbox"
+  },
+  "optPasskey": {
+    "message": "Create passkeys in the Vault",
+    "description": "Checkbox"
+  },
+  "optPasskeyHint": {
+    "message": "When a site offers to create a passkey, create it in the Vault, not on the key itself or in the system. Signing in with passkeys already in the Vault always works.",
+    "description": "Checkbox hint"
+  },
+  "optInline": {
+    "message": "xFloat icon in sign-in fields",
+    "description": "Checkbox"
+  },
+  "optSaveOffer": {
+    "message": "Offer to save passwords",
+    "description": "Checkbox"
+  },
+  "optSaveOfferHint": {
+    "message": "After you sign in or sign up on a site, asks “Save to xFloat?”. Critical records are never touched.",
+    "description": "Checkbox hint"
+  },
+  "onAutofill": {
+    "message": "autofill",
+    "description": "Settings summary item"
+  },
+  "onAutologin": {
+    "message": "auto sign-in",
+    "description": "Settings summary item"
+  },
+  "onAutologout": {
+    "message": "auto sign-out",
+    "description": "Settings summary item"
+  },
+  "onPasskeys": {
+    "message": "passkeys",
+    "description": "Settings summary item"
+  },
+  "onInline": {
+    "message": "field icon",
+    "description": "Settings summary item"
+  },
+  "onSaveOffer": {
+    "message": "saving",
+    "description": "Settings summary item"
+  },
+  "lock": {
+    "message": "Lock",
+    "description": "Button: lock the Vault"
+  },
+  "genNoField": {
+    "message": "no new-password field on this page",
+    "description": "Generated password shown in the popup"
+  },
+  "genCopied": {
+    "message": "copied · the clipboard won't clear by itself",
+    "description": "Generated password copied by the browser"
+  },
+  "genCopyFailed": {
+    "message": "not copied — it is selected, press ⌘C or Ctrl+C",
+    "description": "Clipboard write failed"
+  },
+  "markLocked": {
+    "message": "xFloat: the Vault is locked",
+    "description": "Field icon tooltip"
+  },
+  "markNone": {
+    "message": "xFloat: no records for this site",
+    "description": "Field icon tooltip"
+  },
+  "markPick": {
+    "message": "xFloat: pick a record",
+    "description": "Field icon tooltip"
+  },
+  "genSpec": {
+    "message": "20 characters: letters, digits, symbols",
+    "description": "Generator menu item hint"
+  },
+  "unlockInWindow": {
+    "message": "PIN in the xFloat window, not on the page",
+    "description": "Menu hint under unlock"
+  },
+  "noService": {
+    "message": "no connection to the xFloat service",
+    "description": "Menu: service unreachable"
+  },
+  "listNotArrived": {
+    "message": "the record list did not arrive",
+    "description": "Menu: list failed"
+  },
+  "noRecordsSite": {
+    "message": "No records for this site",
+    "description": "Menu: nothing for this site"
+  },
+  "showAll": {
+    "message": "Show all",
+    "description": "Menu link: open the popup with all records"
+  },
+  "critTitleShort": {
+    "message": "critical: PIN and a confirmation every time",
+    "description": "Tooltip of the crit badge in the menu"
+  },
+  "moreInPopup": {
+    "message": "$N$ more — in the xFloat popup",
+    "description": "Menu: more rows not shown",
+    "placeholders": {
+      "n": {
+        "content": "$1"
+      }
+    }
+  },
+  "saveQ": {
+    "message": "Save to xFloat?",
+    "description": "Save bar title"
+  },
+  "updateQ": {
+    "message": "Update the password in xFloat?",
+    "description": "Save bar title for an update"
+  },
+  "savedNew": {
+    "message": "Saved to xFloat · Inbox folder",
+    "description": "Save bar result"
+  },
+  "savedUpdate": {
+    "message": "Password updated in xFloat",
+    "description": "Save bar result"
+  },
+  "notSaved": {
+    "message": "not saved",
+    "description": "Save bar failure"
+  },
+  "btnUpdate": {
+    "message": "Update password",
+    "description": "Save bar button"
+  },
+  "btnSave": {
+    "message": "Save",
+    "description": "Save bar button"
+  },
+  "btnNotNow": {
+    "message": "Not now",
+    "description": "Save bar button"
+  },
+  "bgBridgeGone": {
+    "message": "the browser bridge disconnected",
+    "description": "Error"
+  },
+  "bgBridgeRestart": {
+    "message": "the browser bridge is restarting",
+    "description": "Error"
+  },
+  "bgBridgeNoAnswerWhy": {
+    "message": "the browser bridge is not responding: $REASON$",
+    "description": "Error",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "bgTabFailed": {
+    "message": "can't open the tab: $REASON$",
+    "description": "Error",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "bgBridgeDenied": {
+    "message": "the xFloat service did not recognize the browser bridge — restart the browser (xFloat was updated, but the browser still holds the old bridge)",
+    "description": "Error: service rejects a stale bridge process"
+  },
+  "bgNoSite": {
+    "message": "no site",
+    "description": "Error"
+  },
+  "bgNotSite": {
+    "message": "not a website",
+    "description": "Error"
+  },
+  "bgPageBlocked": {
+    "message": "the page does not let the extension in",
+    "description": "Error / autofill note"
+  },
+  "bgNoFieldsCopy": {
+    "message": "no sign-in fields on the page — use Copy",
+    "description": "Error"
+  },
+  "bgFieldsGone": {
+    "message": "the fields disappeared from the page",
+    "description": "Error"
+  },
+  "bgSaveStale": {
+    "message": "the offer has expired — submit the form again",
+    "description": "Error"
+  },
+  "bgSaveNameTaken": {
+    "message": "the name for the new record is taken — save it in the xFloat window",
+    "description": "Error"
+  },
+  "bgSaveUnsupported": {
+    "message": "the xFloat service can't save from the browser yet — update xFloat",
+    "description": "Error"
+  },
+  "bgSaveFailed": {
+    "message": "the service did not save it",
+    "description": "Error"
+  },
+  "bgWaSignFailed": {
+    "message": "signing failed",
+    "description": "WebAuthn error"
+  },
+  "bgWaCreateFailed": {
+    "message": "the passkey was not created",
+    "description": "WebAuthn error"
+  },
+  "bgWaUnknown": {
+    "message": "unknown WebAuthn call",
+    "description": "WebAuthn error"
+  },
+  "bgUnknownCmd": {
+    "message": "unknown command",
+    "description": "Error"
+  },
+  "whyLocked": {
+    "message": "the Vault is locked",
+    "description": "Autofill note"
+  },
+  "whyManyRecords": {
+    "message": "several records ($N$) — press “make primary” on the right one",
+    "description": "Autofill note",
+    "placeholders": {
+      "n": {
+        "content": "$1"
+      }
+    }
+  },
+  "whyNoWeb": {
+    "message": "the record has no web login — use Copy",
+    "description": "Autofill note"
+  },
+  "whyManyLogins": {
+    "message": "several logins ($N$) — press “make primary” on the right one, and it will be filled from then on",
+    "description": "Autofill note",
+    "placeholders": {
+      "n": {
+        "content": "$1"
+      }
+    }
+  },
+  "whyPassBusy": {
+    "message": "the password is already filled in on the page",
+    "description": "Autofill note"
+  },
+  "whyCritReturn": {
+    "message": "critical: signed in on return (PIN and touch)",
+    "description": "Autofill note"
+  },
+  "whyCritLogin": {
+    "message": "login filled in; for a critical record the password needs the Fill button",
+    "description": "Autofill note"
+  },
+  "whyNoSecret": {
+    "message": "the service did not hand over the secret",
+    "description": "Autofill note"
+  },
+  "whySignedIn": {
+    "message": "signed in",
+    "description": "Autofill note"
+  },
+  "whyFilledBoth": {
+    "message": "login and password filled in",
+    "description": "Autofill note"
+  },
+  "whyOtp": {
+    "message": "a 2FA code is requested here — the extension can't do that yet",
+    "description": "Autofill note"
+  },
+  "whyUserBusy": {
+    "message": "the login is already filled in on the page",
+    "description": "Autofill note"
+  },
+  "whyNoLogin": {
+    "message": "the record has no login",
+    "description": "Autofill note"
+  },
+  "whyLoginSent": {
+    "message": "login sent — waiting for the password",
+    "description": "Autofill note"
+  },
+  "whyLoginFilled": {
+    "message": "login filled in",
+    "description": "Autofill note"
+  },
+  "whyWaiting": {
+    "message": "waiting for the page to draw its sign-in fields",
+    "description": "Autofill note"
+  },
+  "whyNoFields": {
+    "message": "no sign-in fields on the page",
+    "description": "Autofill note"
+  }
+}

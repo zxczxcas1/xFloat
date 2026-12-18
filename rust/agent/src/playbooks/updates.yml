@@ -1,0 +1,55 @@
+# Автообновления безопасности. Дистрибутив определяется фактами:
+# Debian/Ubuntu — unattended-upgrades, RHEL-семейство — dnf-automatic.
+---
+- hosts: all
+  become: true
+  tasks:
+    - name: unattended-upgrades (Debian/Ubuntu)
+      when: ansible_facts['os_family'] == "Debian"
+      block:
+        - name: Установить unattended-upgrades
+          package:
+            name: unattended-upgrades
+            state: present
+
+        - name: Включить периодические обновления
+          copy:
+            dest: /etc/apt/apt.conf.d/20auto-upgrades
+            mode: "0644"
+            content: |
+              APT::Periodic::Update-Package-Lists "1";
+              APT::Periodic::Unattended-Upgrade "1";
+
+    - name: ПРОВЕРКА · периодика включена (Debian)
+      when: ansible_facts['os_family'] == "Debian"
+      shell: apt-config dump APT::Periodic::Unattended-Upgrade | grep -q '"1"'
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: dnf-automatic (RHEL-семейство)
+      when: ansible_facts['os_family'] == "RedHat"
+      block:
+        - name: Установить dnf-automatic
+          package:
+            name: dnf-automatic
+            state: present
+
+        - name: Только обновления безопасности
+          ini_file:
+            path: /etc/dnf/automatic.conf
+            section: commands
+            option: upgrade_type
+            value: security
+            mode: "0644"
+
+        - name: Включить таймер
+          service:
+            name: dnf-automatic.timer
+            state: started
+            enabled: true
+
+    - name: ПРОВЕРКА · таймер dnf-automatic активен (RHEL)
+      when: ansible_facts['os_family'] == "RedHat"
+      command: systemctl is-active dnf-automatic.timer
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"

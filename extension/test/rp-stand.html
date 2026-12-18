@@ -1,0 +1,129 @@
+<!doctype html>
+<!-- Стенд-RP для отладки пасскеев xFloat: локальный «сервер» прямо в
+     странице. Регистрирует пасскей и проверяет вход ПО СПЕКЕ, как это
+     делает настоящий сайт: challenge, origin, rpIdHash, флаги, подпись
+     WebCrypto публичным ключом из регистрации, credential ID из allow.
+     Каждый шаг печатается зелёным/красным — видно, ГДЕ именно мусор. -->
+<meta charset="utf-8">
+<title>xFloat · стенд пасскеев</title>
+<style>
+ body{font:14px/1.5 -apple-system,sans-serif;max-width:760px;margin:32px auto;padding:0 16px;background:#111;color:#eee}
+ button{font:15px inherit;padding:9px 18px;margin:6px 8px 6px 0;border-radius:9px;border:1px solid #666;background:#222;color:#eee;cursor:pointer}
+ button:hover{border-color:#dcb669}
+ pre{background:#1a1a1a;border:1px solid #333;border-radius:9px;padding:12px;white-space:pre-wrap;word-break:break-all;font-size:12px}
+ .ok{color:#93b98c}.bad{color:#d26f61}.dim{color:#999}
+</style>
+<h2>Стенд пасскеев (rpId = localhost)</h2>
+<p class="dim">Включите в попапе xFloat «Заводить пасскеи». 1 — Регистрация, 2 — Вход.
+Проверки — как у настоящего сервера.</p>
+<button id="reg">1 · Регистрация</button>
+<button id="auth">2 · Вход</button>
+<button id="clr">Сброс</button>
+<pre id="log"></pre>
+<script>
+const log = (m, cls) => {
+  const el = document.getElementById("log");
+  el.innerHTML += (cls ? `<span class="${cls}">${m}</span>` : m) + "\n";
+};
+const b2u = (b) => {
+  const u = new Uint8Array(b); let s = "";
+  for (const x of u) s += String.fromCharCode(x);
+  return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+};
+const u2b = (s) => {
+  s = s.replace(/-/g,"+").replace(/_/g,"/"); while (s.length % 4) s += "=";
+  const bin = atob(s), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u.buffer;
+};
+const sha256 = (b) => crypto.subtle.digest("SHA-256", b);
+const hex = (b) => [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("");
+const eq = (a, b) => hex(a) === hex(b);
+// DER ECDSA → raw r||s (WebCrypto verify ждёт IEEE P1363).
+function derToRaw(der) {
+  const u = new Uint8Array(der);
+  let i = 2; if (u[1] & 0x80) i += u[1] & 0x7f ? 1 : 0; // длинная форма длины
+  i = 2; if (u[1] & 0x80) i = 2 + (u[1] & 0x7f);
+  const out = new Uint8Array(64);
+  for (const half of [0, 32]) {
+    if (u[i++] !== 0x02) throw new Error("DER: нет INTEGER");
+    let len = u[i++];
+    let v = u.slice(i, i + len); i += len;
+    while (v.length > 32) v = v.slice(1);
+    out.set(v, half + 32 - v.length);
+  }
+  return out.buffer;
+}
+const S = {
+  save(k, v) { localStorage.setItem("xf-" + k, v); },
+  load(k) { return localStorage.getItem("xf-" + k); },
+};
+document.getElementById("clr").onclick = () => { localStorage.clear(); document.getElementById("log").textContent = ""; log("сброшено", "dim"); };
+
+document.getElementById("reg").onclick = async () => {
+  try {
+    log("— РЕГИСТРАЦИЯ —");
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+    const userId = crypto.getRandomValues(new Uint8Array(16));
+    const cred = await navigator.credentials.create({ publicKey: {
+      rp: { id: "localhost", name: "стенд" },
+      user: { id: userId, name: "тест@стенд", displayName: "Тест" },
+      challenge, pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      authenticatorSelection: { userVerification: "required" },
+    }});
+    log("объект получен: id=" + cred.id.slice(0, 16) + "…");
+    // clientDataJSON — как проверил бы сервер.
+    const cdj = JSON.parse(new TextDecoder().decode(cred.response.clientDataJSON));
+    log((cdj.type === "webauthn.create" ? "✅" : "❌") + " type=" + cdj.type, cdj.type === "webauthn.create" ? "ok" : "bad");
+    log((cdj.challenge === b2u(challenge) ? "✅" : "❌") + " challenge совпал", cdj.challenge === b2u(challenge) ? "ok" : "bad");
+    log((cdj.origin === location.origin ? "✅" : "❌") + " origin=" + cdj.origin, cdj.origin === location.origin ? "ok" : "bad");
+    const ad = new Uint8Array(cred.response.getAuthenticatorData());
+    const rph = await sha256(new TextEncoder().encode("localhost"));
+    log((eq(ad.slice(0,32), new Uint8Array(rph)) ? "✅" : "❌") + " rpIdHash(authData)", eq(ad.slice(0,32), new Uint8Array(rph)) ? "ok" : "bad");
+    log("флаги: 0x" + ad[32].toString(16) + " (UP:" + !!(ad[32]&1) + " UV:" + !!(ad[32]&4) + " BE:" + !!(ad[32]&8) + " BS:" + !!(ad[32]&16) + " AT:" + !!(ad[32]&64) + ")");
+    const spki = cred.response.getPublicKey();
+    log((spki ? "✅" : "❌") + " getPublicKey() → " + (spki ? spki.byteLength + " байт SPKI" : "нет"), spki ? "ok" : "bad");
+    const tj = cred.toJSON ? cred.toJSON() : null;
+    log((tj && tj.response && tj.response.clientDataJSON ? "✅" : "❌") + " toJSON полный: " + JSON.stringify(tj).slice(0, 120) + "…", tj && tj.response && tj.response.clientDataJSON ? "ok" : "bad");
+    S.save("cred", cred.id); S.save("spki", b2u(spki)); S.save("uid", b2u(userId));
+    log("сохранено: credId и публичный ключ. Жмите «Вход».", "ok");
+  } catch (e) { log("❌ " + e, "bad"); }
+};
+
+document.getElementById("auth").onclick = async () => {
+  try {
+    log("— ВХОД —");
+    const credId = S.load("cred"), spkiB64 = S.load("spki");
+    if (!credId) return log("❌ сначала регистрация", "bad");
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+    const cred = await navigator.credentials.get({ publicKey: {
+      rpId: "localhost", challenge,
+      allowCredentials: [{ type: "public-key", id: u2b(credId) }],
+      userVerification: "required",
+    }});
+    log("объект получен: id=" + cred.id.slice(0, 16) + "…");
+    log((cred.id === credId ? "✅" : "❌") + " credential ID из allow (наш)", cred.id === credId ? "ok" : "bad");
+    const cdjB = cred.response.clientDataJSON;
+    const cdj = JSON.parse(new TextDecoder().decode(cdjB));
+    log((cdj.type === "webauthn.get" ? "✅" : "❌") + " type=" + cdj.type, cdj.type === "webauthn.get" ? "ok" : "bad");
+    log((cdj.challenge === b2u(challenge) ? "✅" : "❌") + " challenge совпал", cdj.challenge === b2u(challenge) ? "ok" : "bad");
+    log((cdj.origin === location.origin ? "✅" : "❌") + " origin=" + cdj.origin, cdj.origin === location.origin ? "ok" : "bad");
+    const ad = new Uint8Array(cred.response.authenticatorData);
+    const rph = await sha256(new TextEncoder().encode("localhost"));
+    log((eq(ad.slice(0,32), new Uint8Array(rph)) ? "✅" : "❌") + " rpIdHash", eq(ad.slice(0,32), new Uint8Array(rph)) ? "ok" : "bad");
+    log("флаги: 0x" + ad[32].toString(16) + " (UP:" + !!(ad[32]&1) + " UV:" + !!(ad[32]&4) + " BE:" + !!(ad[32]&8) + " BS:" + !!(ad[32]&16) + ")");
+    const uh = cred.response.userHandle;
+    log("userHandle: " + (uh ? b2u(uh) : "null") + " (ожидали " + S.load("uid") + ")", uh && b2u(uh) === S.load("uid") ? "ok" : "dim");
+    // Подпись — публичным ключом РЕГИСТРАЦИИ, как сервер.
+    const key = await crypto.subtle.importKey("spki", u2b(spkiB64), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const cdh = await sha256(cdjB);
+    const msg = new Uint8Array(ad.length + 32);
+    msg.set(ad); msg.set(new Uint8Array(cdh), ad.length);
+    const okSig = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, derToRaw(cred.response.signature), msg);
+    log((okSig ? "✅ ПОДПИСЬ ВЕРНА" : "❌ ПОДПИСЬ НЕ БЬЁТСЯ"), okSig ? "ok" : "bad");
+    const tj = cred.toJSON ? cred.toJSON() : null;
+    log((tj && tj.response && tj.response.signature ? "✅" : "❌") + " toJSON полный: " + JSON.stringify(tj).slice(0, 140) + "…", tj && tj.response && tj.response.signature ? "ok" : "bad");
+    log(okSig ? "ИТОГ: вход валиден по спеке." : "ИТОГ: см. красное выше.", okSig ? "ok" : "bad");
+  } catch (e) { log("❌ " + e, "bad"); }
+};
+</script>

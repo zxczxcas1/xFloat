@@ -1,0 +1,72 @@
+# Гигиена Docker: ротация логов (иначе json-логи съедают диск),
+# live-restore (контейнеры переживают перезапуск демона), пользователь
+# в группу docker. Скучно, но именно из-за этого падают серверы.
+#
+# Переменные (мастер): docker_user (в группу docker; пусто — пропустить).
+---
+- hosts: all
+  become: true
+  vars:
+    docker_user: ""
+
+  pre_tasks:
+    - name: Docker установлен?
+      command: docker --version
+      register: dv
+      changed_when: false
+      failed_when: false
+
+    - name: Нет docker — честный отказ
+      assert:
+        that: dv.rc == 0
+        fail_msg: "Docker не установлен — сначала «Первоначальная настройка»"
+
+  tasks:
+    - name: Бэкап существующего daemon.json (если есть)
+      copy:
+        src: /etc/docker/daemon.json
+        dest: /etc/docker/daemon.json.bak-xfloat
+        remote_src: true
+        force: false
+      failed_when: false
+
+    - name: daemon.json — ротация логов и live-restore
+      copy:
+        dest: /etc/docker/daemon.json
+        mode: "0644"
+        content: |
+          {
+            "log-driver": "json-file",
+            "log-opts": { "max-size": "10m", "max-file": "3" },
+            "live-restore": true
+          }
+      register: dj
+
+    - name: Перезапустить docker при смене конфигурации
+      when: dj is changed
+      service:
+        name: docker
+        state: restarted
+
+    - name: Пользователь в группу docker
+      when: docker_user | length > 0
+      user:
+        name: "{{ docker_user }}"
+        groups: docker
+        append: true
+
+    # ── ПРОВЕРКИ ──
+    - name: ПРОВЕРКА · docker отвечает
+      command: docker info
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · ротация логов в конфиге демона
+      shell: 'docker info 2>/dev/null | grep -q "Logging Driver: json-file"'
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · live-restore включён
+      shell: "grep -q '\"live-restore\": true' /etc/docker/daemon.json"
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"

@@ -1,0 +1,153 @@
+# Здоровье сервера с уведомлением в Telegram: диск, упавшие юниты,
+# свежесть бэкапа restic. Сообщение уходит ТОЛЬКО при проблеме и не
+# чаще раза в 6 часов на каждую (антиспам по файлу-штампу).
+#
+# Токен бота ложится в /etc/xfloat-health.conf (root, 0600) — тот же
+# класс хранения, что пароль restic: серверный секрет на сервере.
+# В командную строку curl токен не попадает (конфиг со stdin).
+#
+# Переменные (мастер): tg_token (запись Vault), tg_chat, disk_limit.
+---
+- hosts: all
+  become: true
+  vars:
+    tg_token: ""
+    tg_chat: ""
+    disk_limit: "85"
+
+  pre_tasks:
+    - name: Токен и чат обязательны
+      assert:
+        that: tg_token | length > 0 and tg_chat | length > 0
+        fail_msg: "tg_token/tg_chat пусты — привяжите запись Vault и укажите чат"
+
+  tasks:
+    - name: Конфиг (root, 0600)
+      copy:
+        dest: /etc/xfloat-health.conf
+        mode: "0600"
+        content: |
+          TG_TOKEN={{ tg_token }}
+          TG_CHAT={{ tg_chat }}
+          DISK_LIMIT={{ disk_limit }}
+      no_log: true
+
+    - name: Скрипт проверки
+      copy:
+        dest: /usr/local/bin/xfloat-health
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # Проверки здоровья; шлёт в Telegram только проблемы, с антиспамом.
+          set -u
+          . /etc/xfloat-health.conf
+          STAMPS=/var/lib/xfloat-health
+          mkdir -p "$STAMPS"
+          H=$(hostname)
+
+          notify() { # ключ-антиспама, текст
+            local key="$1" text="$2" stamp="$STAMPS/$1"
+            # не чаще раза в 6 часов на проблему
+            if [ -f "$stamp" ] && [ $(( $(date +%s) - $(stat -c %Y "$stamp") )) -lt 21600 ]; then
+              return
+            fi
+            # Штамп ставим ТОЛЬКО после удачной отправки: иначе неудача
+            # (нет сети, кривой токен) заглушила бы проблему на 6 часов.
+            if printf 'url = "https://api.telegram.org/bot%s/sendMessage"\ndata-urlencode = "chat_id=%s"\ndata-urlencode = "text=%s"\n' \
+                 "$TG_TOKEN" "$TG_CHAT" "⚠ $H: $text" | curl -s --max-time 15 -K - >/dev/null; then
+              touch "$stamp"
+            else
+              echo "xfloat-health: не отправилось: $key" >&2
+            fi
+          }
+          ok() { rm -f "$STAMPS/$1"; } # проблема ушла — антиспам сброшен
+
+          # 1. Диск: любой раздел выше порога
+          while read -r use mnt; do
+            p=${use%\%}
+            if [ "$p" -ge "$DISK_LIMIT" ]; then
+              notify "disk-$(echo "$mnt" | tr / _)" "диск $mnt заполнен на $use"
+            else
+              ok "disk-$(echo "$mnt" | tr / _)"
+            fi
+          done < <(df -h --output=pcent,target -x tmpfs -x devtmpfs -x overlay | tail -n +2)
+
+          # 2. Упавшие юниты systemd (--plain убирает маркер ● из вывода)
+          failed=$(systemctl --failed --no-legend --plain | awk "{print \$1}" | head -5)
+          if [ -n "$failed" ]; then
+            notify units "упавшие юниты: $(echo "$failed" | tr "\n" " ")"
+          else
+            ok units
+          fi
+
+          # 3. Свежесть бэкапа restic (если он настроен нашим плейбуком)
+          if [ -f /etc/restic/env ]; then
+            set -a; . /etc/restic/env; set +a
+            last=$(restic snapshots --latest 1 --json 2>/dev/null \
+              | grep -o '"time":"[^"]*"' | tail -1 | cut -d'"' -f4)
+            if [ -n "$last" ]; then
+              age=$(( ( $(date +%s) - $(date -d "$last" +%s) ) / 3600 ))
+              if [ "$age" -gt 48 ]; then
+                notify backup "бэкап restic старше ${age} ч"
+              else
+                ok backup
+              fi
+            else
+              notify backup "бэкап restic: снапшоты не читаются"
+            fi
+          fi
+          exit 0
+
+    - name: Служба (oneshot)
+      register: svc
+      copy:
+        dest: /etc/systemd/system/xfloat-health.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=xFloat health check
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/xfloat-health
+
+    - name: Таймер (каждый час)
+      copy:
+        dest: /etc/systemd/system/xfloat-health.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=xFloat health check timer
+          [Timer]
+          OnBootSec=5min
+          OnUnitActiveSec=1h
+          [Install]
+          WantedBy=timers.target
+      register: tmr
+
+    # По ЛЮБОМУ из двух юнитов: раньше reload привязывался только к
+    # таймеру, и правка службы молча не подхватывалась (ревизия).
+    - name: Перечитать юниты
+      when: tmr is changed or svc is changed
+      command: systemctl daemon-reload
+
+    - name: Включить таймер
+      service:
+        name: xfloat-health.timer
+        state: started
+        enabled: true
+
+    # ── ПРОВЕРКИ ──
+    - name: ПРОВЕРКА · скрипт отрабатывает без ошибок
+      command: /usr/local/bin/xfloat-health
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · таймер активен и включён
+      shell: systemctl is-active xfloat-health.timer && systemctl is-enabled xfloat-health.timer
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · конфиг закрыт (0600, root)
+      shell: 'stat -c "%a %U" /etc/xfloat-health.conf | grep -qx "600 root"'
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"

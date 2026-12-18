@@ -1,0 +1,185 @@
+# Личный VPN: WireGuard-сервер + один клиент за прогон.
+#
+# Сервер: ключи в /etc/wireguard (0700), wg0 10.8.0.1/24, SaveConfig=true —
+# добавленные клиенты переживают перезагрузку без правки конфига руками.
+# Клиент: ключ генерится на сервере, готовый конфиг печатается в вывод
+# прогона — скопируйте его в приложение WireGuard (или в файл .conf).
+# Повторный прогон с тем же именем клиента ничего не ломает (идемпотентен),
+# с новым именем — добавляет ещё одного клиента со следующим адресом.
+#
+# Переменные (мастер): wg_port, client_name, client_dns, endpoint
+# (адрес сервера для клиента; пусто — адрес цели из инвентаря).
+---
+- hosts: all
+  become: true
+  vars:
+    wg_port: "51820"
+    client_name: "notebook"
+    client_dns: "1.1.1.1"
+    endpoint: ""
+    # Что клиент гонит через VPN: весь трафик (0.0.0.0/0) или только
+    # сети за сервером (split-tunnel, например «10.8.0.0/24 198.51.100.0/24»).
+    client_allowed: "0.0.0.0/0"
+
+  pre_tasks:
+    - name: Имя клиента — только буквы/цифры/дефис (станет именем файла)
+      assert:
+        that: client_name is match("^[A-Za-z0-9_-]+$")
+        fail_msg: "client_name: латиница, цифры, дефис"
+
+  tasks:
+    - name: Установить wireguard
+      package:
+        name: wireguard
+        state: present
+
+    # Не модуль sysctl: он из коллекции ansible.posix, а плейбуки живут
+    # на голом ansible-core. Файл + перечитать — тот же результат.
+    - name: Форвардинг пакетов (persistent)
+      copy:
+        dest: /etc/sysctl.d/99-wireguard.conf
+        mode: "0644"
+        content: "net.ipv4.ip_forward = 1\n"
+      register: fwd
+
+    - name: Применить sysctl
+      when: fwd is changed
+      command: sysctl --system
+      changed_when: true
+
+    - name: Каталоги ключей (только root)
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - /etc/wireguard
+        - /etc/wireguard/clients
+
+    - name: Ключ сервера (один раз)
+      shell: umask 077 && wg genkey > /etc/wireguard/server.key
+      args:
+        creates: /etc/wireguard/server.key
+
+    - name: Публичный ключ сервера
+      shell: wg pubkey < /etc/wireguard/server.key > /etc/wireguard/server.pub
+      args:
+        creates: /etc/wireguard/server.pub
+
+    # Конфиг создаётся ОДИН раз: дальше им владеет wg-quick (SaveConfig
+    # дописывает peers сам), перезапись стёрла бы живых клиентов.
+    - name: Определить внешний интерфейс
+      set_fact:
+        wan_if: "{{ ansible_default_ipv4.interface | default('eth0') }}"
+
+    - name: wg0.conf (создаётся один раз, дальше SaveConfig)
+      shell: |
+        umask 077
+        cat > /etc/wireguard/wg0.conf <<EOF
+        [Interface]
+        Address = 10.8.0.1/24
+        ListenPort = {{ wg_port }}
+        PrivateKey = $(cat /etc/wireguard/server.key)
+        SaveConfig = true
+        PostUp = iptables -t nat -A POSTROUTING -o {{ wan_if }} -j MASQUERADE
+        PostDown = iptables -t nat -D POSTROUTING -o {{ wan_if }} -j MASQUERADE
+        EOF
+      args:
+        creates: /etc/wireguard/wg0.conf
+
+    - name: Открыть порт WireGuard в ufw (если он есть)
+      shell: |
+        command -v ufw >/dev/null || exit 90
+        ufw status | grep -q "{{ wg_port }}/udp" && exit 90
+        ufw allow {{ wg_port }}/udp
+      register: wgufw
+      changed_when: wgufw.rc == 0
+      failed_when: wgufw.rc not in [0, 90]
+
+    # Без разрешения форварда ufw (DEFAULT_FORWARD_POLICY=DROP) туннель
+    # поднимался, все проверки проходили — а интернета у клиента не было.
+    - name: Разрешить форвард из туннеля (ufw route)
+      shell: |
+        command -v ufw >/dev/null || exit 90
+        ufw route allow in on wg0 2>/dev/null | grep -q "existing" && exit 90
+        exit 0
+      register: wgroute
+      changed_when: wgroute.rc == 0
+      failed_when: wgroute.rc not in [0, 90]
+
+    - name: Запустить и включить wg0
+      service:
+        name: wg-quick@wg0
+        state: started
+        enabled: true
+
+    # ── клиент ──
+    - name: Ключ клиента (один раз на имя)
+      shell: umask 077 && wg genkey > /etc/wireguard/clients/{{ client_name }}.key
+      args:
+        creates: "/etc/wireguard/clients/{{ client_name }}.key"
+
+    # Имя честное: задача ДОБАВЛЯЕТ клиента на сервер (wg set peer), а не
+    # только выбирает адрес — с changed_when: false «добавлен клиент»
+    # никогда не показывался в «что изменилось» (ревизия).
+    - name: Добавить клиента «{{ client_name }}» (следующий свободный адрес)
+      shell: |
+        set -e
+        pub=$(wg pubkey < /etc/wireguard/clients/{{ client_name }}.key)
+        # Уже добавлен? Берём его адрес, ничего не меняем.
+        existing=$(wg show wg0 allowed-ips | awk -v p="$pub" '$1==p {print $2}')
+        if [ -n "$existing" ]; then echo "EXIST $existing" | cut -d/ -f1; exit 0; fi
+        used=$(wg show wg0 allowed-ips | awk '{print $2}' | cut -d. -f4 | cut -d/ -f1 | sort -n)
+        n=2
+        for u in $used; do [ "$n" = "$u" ] && n=$((n+1)) || true; done
+        ip="10.8.0.$n"
+        wg set wg0 peer "$pub" allowed-ips "$ip/32"
+        wg-quick save wg0
+        echo "NEW $ip"
+      register: client_ip
+      changed_when: client_ip.stdout is defined and client_ip.stdout.startswith('NEW')
+
+    - name: Собрать конфиг клиента
+      shell: |
+        ep="{{ endpoint if endpoint | length > 0 else ansible_host | default(inventory_hostname) }}"
+        cat <<EOF
+        [Interface]
+        PrivateKey = $(cat /etc/wireguard/clients/{{ client_name }}.key)
+        Address = {{ (client_ip.stdout | default('NEW 10.8.0.x')).split() | last }}/24
+        DNS = {{ client_dns }}
+
+        [Peer]
+        PublicKey = $(cat /etc/wireguard/server.pub)
+        Endpoint = $ep:{{ wg_port }}
+        AllowedIPs = {{ client_allowed }}
+        PersistentKeepalive = 25
+        EOF
+      register: client_conf
+      changed_when: false
+
+    # В выводе — ПРИВАТНЫЙ ключ клиента, и он осядет в журнале прогонов:
+    # выдать конфиг иначе прогону нечем, но молчать об этом нельзя.
+    - name: КОНФИГ КЛИЕНТА «{{ client_name }}» — скопируйте и УДАЛИТЕ из журнала прогонов (внутри приватный ключ)
+      debug:
+        msg: "{{ client_conf.stdout_lines | default(['(предпросмотр: конфиг соберётся при применении)']) }}"
+
+    # ── ПРОВЕРКИ ──
+    - name: ПРОВЕРКА · интерфейс wg0 поднят и слушает порт
+      shell: wg show wg0 listen-port | grep -qx "{{ wg_port }}"
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · форвардинг включён
+      shell: sysctl -n net.ipv4.ip_forward | grep -qx 1
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · клиент в списке peers
+      shell: wg show wg0 allowed-ips | grep -q "$(wg pubkey < /etc/wireguard/clients/{{ client_name }}.key)"
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · автозапуск включён
+      shell: systemctl is-enabled wg-quick@wg0 | grep -qx enabled
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"

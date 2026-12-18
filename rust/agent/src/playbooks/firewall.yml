@@ -1,0 +1,128 @@
+# Фаервол: ufw (Debian/Ubuntu) или firewalld (RHEL-семейство).
+# Правило любого плейбука, трогающего доступ (ARCHITECTURE §11):
+#   1. SSH открывается ДО включения фаервола;
+#   2. перед включением ставится автооткат по таймеру (at, 5 минут);
+#   3. откат отменяется только после того, как Ansible дошёл до следующей
+#      задачи по SSH — то есть соединение пережило включение.
+# Обрыв между включением и проверкой чинится сам: сработает at.
+---
+- hosts: all
+  become: true
+  vars:
+    ssh_port: "{{ ansible_port | default(22) }}"
+    # Какие порты открыть своим приложениям: через пробел, «8080» или
+    # «9000/udp». Раньше открыть порт было НЕЧЕМ — фаервол включался, а
+    # первое же приложение правили руками, мимо плейбуков.
+    open_ports: ""
+  tasks:
+    - name: ufw (Debian/Ubuntu)
+      when: ansible_facts['os_family'] == "Debian"
+      block:
+        - name: Установить ufw и at
+          package:
+            name: [ufw, at]
+            state: present
+
+        - name: Служба atd запущена (для автоотката)
+          service:
+            name: atd
+            state: started
+            enabled: true
+
+        - name: Разрешить SSH — до включения
+          community.general.ufw:
+            rule: allow
+            port: "{{ ssh_port }}"
+            proto: tcp
+
+        - name: Открыть порты приложений ({{ open_ports }})
+          when: open_ports | trim | length > 0
+          community.general.ufw:
+            rule: allow
+            port: "{{ item.split('/')[0] }}"
+            proto: "{{ item.split('/')[1] if '/' in item else 'tcp' }}"
+          loop: "{{ open_ports.split() }}"
+
+        - name: Автооткат по таймеру — до включения
+          shell: |
+            echo 'ufw --force disable' | at now + 5 minutes 2>&1 \
+              | awk '/^job/{print $2}' > /run/secrets-agent-fw-rollback
+          changed_when: true
+
+        - name: Включить ufw (deny входящие по умолчанию)
+          community.general.ufw:
+            state: enabled
+            policy: deny
+            direction: incoming
+
+        - name: Соединение пережило включение — снять автооткат
+          shell: |
+            [ -f /run/secrets-agent-fw-rollback ] && atrm "$(cat /run/secrets-agent-fw-rollback)" || true
+            rm -f /run/secrets-agent-fw-rollback
+          changed_when: true
+
+        - name: ПРОВЕРКА · ufw активен и SSH разрешён
+          shell: ufw status | grep -q "^Status. active" && ufw status | grep -q "{{ ssh_port }}/tcp"
+          changed_when: false
+          ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: firewalld (RHEL-семейство)
+      when: ansible_facts['os_family'] == "RedHat"
+      block:
+        - name: Установить firewalld и at
+          package:
+            name: [firewalld, at]
+            state: present
+
+        - name: Служба atd запущена (для автоотката)
+          service:
+            name: atd
+            state: started
+            enabled: true
+
+        # Порядок как в ufw-ветке: SSH разрешается ДО запуска фаервола.
+        # Раньше firewalld стартовал первым, а правило было «сервис ssh»
+        # (= порт 22) — сервер с перенесённым SSH обрывало.
+        - name: Разрешить SSH — до включения
+          ansible.posix.firewalld:
+            port: "{{ ssh_port }}/tcp"
+            permanent: true
+            state: enabled
+
+        - name: Открыть порты приложений ({{ open_ports }})
+          when: open_ports | trim | length > 0
+          ansible.posix.firewalld:
+            port: "{{ item if '/' in item else item ~ '/tcp' }}"
+            permanent: true
+            immediate: false
+            state: enabled
+          loop: "{{ open_ports.split() }}"
+
+        - name: Автооткат по таймеру — до включения
+          shell: |
+            echo 'systemctl stop firewalld' | at now + 5 minutes 2>&1 \
+              | awk '/^job/{print $2}' > /run/secrets-agent-fw-rollback
+          changed_when: true
+
+        - name: Запустить firewalld
+          service:
+            name: firewalld
+            state: started
+            enabled: true
+
+        # permanent-правила выше применяются загрузкой; на уже работающем
+        # firewalld (повторный прогон) их подхватывает reload.
+        - name: Перечитать правила firewalld
+          shell: firewall-cmd --reload
+          changed_when: false
+
+        - name: Соединение пережило включение — снять автооткат (firewalld)
+          shell: |
+            [ -f /run/secrets-agent-fw-rollback ] && atrm "$(cat /run/secrets-agent-fw-rollback)" || true
+            rm -f /run/secrets-agent-fw-rollback
+          changed_when: true
+
+        - name: ПРОВЕРКА · firewalld активен и наш порт SSH разрешён
+          shell: firewall-cmd --state | grep -q running && firewall-cmd --list-ports | grep -q "{{ ssh_port }}/tcp"
+          changed_when: false
+          ignore_errors: "{{ ansible_check_mode }}"

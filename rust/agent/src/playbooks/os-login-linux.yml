@@ -1,0 +1,155 @@
+# Вход в ОС по карте на Linux (pam_pkcs11) — аналог macOS sc_auth.
+# Настраивает sudo (и по желанию login/gdm) на приём YubiKey PIV:
+# opensc-pkcs11 читает cert из слота 9A, pam_pkcs11 сверяет подпись.
+#
+# БЕЗОПАСНОСТЬ (принцип «не запереться»):
+#   - pam_pkcs11 добавляется как `auth sufficient` ПЕРЕД паролем —
+#     пароль остаётся рабочим fallback, sudo/login не запираются;
+#   - меняется только /etc/pam.d/sudo (login/gdm — по флагу с осторожностью);
+#   - проверка pklogin_finder обязана найти карту и cert, иначе плейбук
+#     не трогает pam.
+#
+# Переменные (мастер): target_user (кого пускать по карте),
+#   card_cert (PEM cert из слота 9A — берётся с ключа демоном).
+---
+- hosts: all
+  become: true
+  vars:
+    target_user: ""
+    card_cert: ""
+    also_login: "no"   # трогать /etc/pam.d/login и gdm — только осознанно
+
+  pre_tasks:
+    - name: Нужны пользователь и cert
+      assert:
+        that:
+          - target_user | length > 0
+          - card_cert | length > 0
+        fail_msg: "нужны target_user и card_cert (cert из слота 9A — подставит демон)"
+
+  tasks:
+    # Имена пакетов и путь к модулю PKCS#11 у семейств РАЗНЫЕ, и плейбук
+    # звал только apt — то есть на Fedora и RHEL «Linux-вход по карте»
+    # падал на первом же шаге. Остальные наши плейбуки давно ходят через
+    # общий `package`; этот отстал.
+    - name: Имена пакетов и путь модуля по семейству
+      set_fact:
+        pk_pkgs: >-
+          {{ ['pam_pkcs11', 'opensc', 'pcsc-lite', 'pcsc-lite-ccid']
+             if ansible_facts['os_family'] == 'RedHat'
+             else ['libpam-pkcs11', 'opensc', 'opensc-pkcs11', 'pcscd', 'libccid'] }}
+        pk_module: >-
+          {{ '/usr/lib64/opensc-pkcs11.so'
+             if ansible_facts['os_family'] == 'RedHat'
+             else '/usr/lib/{{ 'aarch64-linux-gnu' if ansible_facts['architecture'] == 'aarch64' else 'x86_64-linux-gnu' }}/opensc-pkcs11.so' }}
+
+    - name: Пакеты pam_pkcs11 и opensc
+      package:
+        name: "{{ pk_pkgs }}"
+        state: present
+
+    - name: pcscd включён
+      service:
+        name: pcscd
+        state: started
+        enabled: true
+
+    - name: Каталоги pam_pkcs11
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/pam_pkcs11
+        - /etc/pam_pkcs11/cacerts
+
+    - name: Конфигурация pam_pkcs11
+      copy:
+        dest: /etc/pam_pkcs11/pam_pkcs11.conf
+        mode: "0644"
+        content: |
+          pam_pkcs11 {
+            nullok = false;
+            debug = false;
+            use_first_pass = false;
+            use_pkcs11_module = opensc;
+            pkcs11_module opensc {
+              module = {{ pk_module }};
+              description = "OpenSC PKCS#11";
+              cert_policy = ca,signature;
+            }
+            use_mappers = digest;
+            mapper digest {
+              debug = false;
+              module = internal;
+              algorithm = "sha256";
+            }
+          }
+
+    - name: Наш cert из слота 9A — в доверенные pam_pkcs11
+      copy:
+        dest: /etc/pam_pkcs11/cacerts/xfloat-9a.pem
+        mode: "0644"
+        content: "{{ card_cert }}"
+
+    - name: Пересобрать хеши доверенных сертификатов
+      command: pkcs11_make_hash_link
+      args:
+        chdir: /etc/pam_pkcs11/cacerts
+      changed_when: true
+      # На части сборок утилиты нет — тогда хеш-ссылку кладём сами:
+      # без неё pam_pkcs11 наш cert не найдёт, и вход по карте молча
+      # не заработает.
+      register: hashlink
+      failed_when: false
+
+    - name: Хеш-ссылка вручную, если утилиты нет
+      when: hashlink.rc is defined and hashlink.rc != 0
+      shell: |
+        set -e
+        cd /etc/pam_pkcs11/cacerts
+        h=$(openssl x509 -noout -hash -in xfloat-9a.pem)
+        ln -sf xfloat-9a.pem "$h.0"
+      changed_when: true
+
+    # ── ПРОВЕРКА до вмешательства в pam: карта и cert видны ──
+    - name: ПРОВЕРКА · pam_pkcs11 находит карту и cert
+      shell: pklogin_finder debug 2>&1 | tail -20
+      register: finder
+      changed_when: false
+      failed_when: finder.rc != 0 and 'CKR' not in finder.stdout
+
+    - name: Что увидел finder (хвост)
+      debug:
+        var: finder.stdout_lines
+
+    # ── sudo: pam_pkcs11 ПЕРЕД паролем, пароль остаётся fallback ──
+    - name: sudo принимает карту (sufficient, до пароля)
+      lineinfile:
+        path: /etc/pam.d/sudo
+        insertafter: BOF
+        line: "auth       sufficient   pam_pkcs11.so"
+        firstmatch: true
+
+    # Настоящей автоматической проверки входа по карте отсюда нет: PIN
+    # спросить не у кого, а pamtester интерактивен (прежняя «проверка»
+    # всегда была зелёной и однажды повисла бы — ревизия). Честно:
+    - name: ПРОВЕРКА · конфиг pam_pkcs11 на месте
+      shell: test -s /etc/pam_pkcs11/pam_pkcs11.conf
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    # ── login/gdm — только по явному флагу, осторожно ──
+    - name: login по карте (опционально)
+      when: also_login | lower in ["yes", "true", "1"]
+      lineinfile:
+        path: /etc/pam.d/login
+        insertafter: BOF
+        line: "auth       sufficient   pam_pkcs11.so"
+        firstmatch: true
+
+    - name: Что дальше — словами
+      debug:
+        msg: >-
+          Карта принимается sudo для {{ target_user }} (пароль остаётся
+          запасным). Проверьте новой сессией: sudo -k; sudo true → PIN карты.

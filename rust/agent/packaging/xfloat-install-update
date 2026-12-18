@@ -1,0 +1,88 @@
+#!/bin/sh
+# Помощник установки обновления xFloat. Запускается ОТ ROOT через pkexec:
+#
+#   pkexec /usr/libexec/xfloat/xfloat-install-update /путь/к/пакету.rpm|.deb
+#
+# Зачем он, если служба уже всё проверила. Служба проверяет в папке
+# пользователя, а ставит root. Между этими двумя моментами файл могла
+# подменить любая программа под тем же человеком — и тогда root поставил
+# бы чужое, по паролю, который человек ввёл, «потому что это обновление».
+#
+# Поэтому здесь, уже от root:
+#   1. копируем пакет, манифест и подпись в свой каталог (0700, root);
+#   2. сверяем ВСЁ заново бинарём /usr/bin/xfloat-agent — он принадлежит
+#      root и есть стоящая сейчас версия: подпись ключом владельца,
+#      версия строго новее, sha256 и размер файла;
+#   3. проверяем, что внутри именно пакет xfloat или xfloat-agent;
+#   4. ставим — без --allow-downgrades: откат отсекает пункт 2.
+#
+# Подпись rpm (GPG) не проверяется и не нужна: её роль играет подпись
+# манифеста. Отсюда --allow-unsigned-rpm у zypper.
+set -eu
+umask 077
+
+die() { echo "xfloat-install-update: $*" >&2; exit "${2:-2}"; }
+
+[ "$(id -u)" = 0 ] || die "нужен root (запуск через pkexec)"
+[ $# -eq 1 ] || die "использование: $0 ПАКЕТ"
+
+SRC=$1
+DIR=$(dirname -- "$SRC")
+BASE=$(basename -- "$SRC")
+case "$BASE" in
+  *.deb) FMT=deb ;;
+  *.rpm) FMT=rpm ;;
+  *) die "не пакет: $BASE" ;;
+esac
+case "$BASE" in
+  xfloat_[0-9]*|xfloat-agent_[0-9]*|xfloat-[0-9]*|xfloat-agent-[0-9]*) ;;
+  *) die "не пакет xFloat: $BASE" ;;
+esac
+
+AGENT=/usr/bin/xfloat-agent
+[ -x "$AGENT" ] || die "нет $AGENT — нечем сверить подпись"
+
+WORK=$(mktemp -d /var/tmp/xfloat-update.XXXXXX)
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+# cp, а не mv: исходник в чужой (пользовательской) папке. Ссылки не
+# разыменовываем вслепую — копируем содержимое, а сверка ниже решит.
+cp -- "$SRC" "$WORK/$BASE"
+cp -- "$DIR/xfloat-release.json" "$WORK/xfloat-release.json" \
+  || die "рядом с пакетом нет манифеста релиза"
+cp -- "$DIR/xfloat-release.json.sig" "$WORK/xfloat-release.json.sig" \
+  || die "рядом с пакетом нет подписи релиза"
+
+# HOME — корневой: язык сообщений и прочие настройки службы читать из
+# профиля пользователя от root незачем.
+HOME=/root "$AGENT" verify-update "$WORK/$BASE" \
+  "$WORK/xfloat-release.json" "$WORK/xfloat-release.json.sig" \
+  || die "пакет не прошёл сверку подписи — установка отменена" 3
+
+if [ "$FMT" = deb ]; then
+  NAME=$(dpkg-deb -f "$WORK/$BASE" Package)
+else
+  NAME=$(rpm -qp --qf '%{NAME}' "$WORK/$BASE" 2>/dev/null)
+fi
+case "$NAME" in
+  xfloat|xfloat-agent) ;;
+  *) die "внутри не пакет xFloat ($NAME)" 3 ;;
+esac
+
+# Без exec: после установки ещё убрать за собой каталог (trap EXIT).
+pm_install() {
+  if [ "$FMT" = deb ]; then
+    if command -v apt-get >/dev/null; then
+      apt-get install -y "$WORK/$BASE"; return
+    fi
+    dpkg -i "$WORK/$BASE"; return
+  fi
+  if command -v dnf >/dev/null; then
+    dnf install -y "$WORK/$BASE"; return
+  fi
+  if command -v zypper >/dev/null; then
+    zypper --non-interactive install --allow-unsigned-rpm "$WORK/$BASE"; return
+  fi
+  rpm -Uvh "$WORK/$BASE"
+}
+pm_install

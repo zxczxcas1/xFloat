@@ -1,0 +1,209 @@
+
+@font-face {
+    font-family: "Golos Text";
+    src: url("fonts/GolosText.ttf") format("truetype-variations");
+    font-weight: 400 900;
+    font-display: swap;
+}
+
+:root {
+    --deep: #0A0908; --ground: #121010; --surf: #1A1714; --surf2: #232019;
+    --line: #4A4239; --line-soft: #312C25;
+    --ink: #F7F2E8; --ink2: #CBC2B2; --ink3: #9C9384;
+    --acc: #DCB669; --acc-hot: #F5D89A; --acc-dim: #8C7439;
+    --acc-wash: rgba(220, 182, 105, .14);
+    --ok: #93B98C; --warn: #DBA05B; --crit: #D26F61;
+    --on-acc: #141110;
+    --ui: "Golos Text", "Helvetica Neue", Arial, sans-serif;
+    --mono: "IBM Plex Mono", "SF Mono", ui-monospace, monospace;
+}
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme="brass"]) {
+        --deep: #DAD4C6; --ground: #E8E3D7; --surf: #F7F5EF; --surf2: #FFFFFF;
+        --line: #BFB6A4; --line-soft: #DBD4C4;
+        --ink: #171410; --ink2: #4A4239; --ink3: #756C5E;
+        --acc: #7A5A12; --acc-hot: #96721C; --acc-dim: #B49B5C;
+        --acc-wash: rgba(122, 90, 18, .13);
+        --ok: #356034; --warn: #7C4A12; --crit: #812C22;
+        --on-acc: #FFFDF7;
+    }
+}
+:root[data-theme="paper"] {
+    --deep: #DAD4C6; --ground: #E8E3D7; --surf: #F7F5EF; --surf2: #FFFFFF;
+    --line: #BFB6A4; --line-soft: #DBD4C4;
+    --ink: #171410; --ink2: #4A4239; --ink3: #756C5E;
+    --acc: #7A5A12; --acc-hot: #96721C; --acc-dim: #B49B5C;
+    --acc-wash: rgba(122, 90, 18, .13);
+    --ok: #356034; --warn: #7C4A12; --crit: #812C22;
+    --on-acc: #FFFDF7;
+}
+:root[data-theme="brass"] {
+    --deep: #0A0908; --ground: #121010; --surf: #1A1714; --surf2: #232019;
+    --line: #4A4239; --line-soft: #312C25;
+    --ink: #F7F2E8; --ink2: #CBC2B2; --ink3: #9C9384;
+    --acc: #DCB669; --acc-hot: #F5D89A; --acc-dim: #8C7439;
+    --acc-wash: rgba(220, 182, 105, .14);
+    --ok: #93B98C; --warn: #DBA05B; --crit: #D26F61;
+    --on-acc: #141110;
+}
+
+/* Атрибут hidden обязан побеждать любые наши display — на этом уже
+   обожглись: form { display:flex } показал спрятанные PIN-формы. */
+[hidden] { display: none !important; }
+
+* { box-sizing: border-box; margin: 0; }
+body {
+    width: 380px;
+    background: var(--ground);
+    color: var(--ink);
+    font: 13px/1.45 var(--ui);
+    zoom: var(--scale, 1);
+}
+
+header {
+    display: flex; align-items: center; gap: 9px;
+    padding: 13px 15px;
+    background: var(--surf);
+    border-bottom: 1px solid var(--line-soft);
+    font-weight: 600; letter-spacing: .01em;
+}
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ink3); flex: none; }
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--crit); }
+
+section { padding: 13px 15px; }
+h2 {
+    font-size: 10.5px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: .09em;
+    color: var(--ink3);
+    margin-bottom: 6px;
+}
+
+button {
+    font: inherit; font-weight: 600;
+    border: 0; border-radius: 8px;
+    padding: 8px 13px;
+    cursor: pointer;
+}
+.primary { background: var(--acc); color: var(--on-acc); }
+.primary:hover { background: var(--acc-hot); }
+.ghost {
+    background: transparent; color: var(--ink2);
+    border: 1px solid var(--line);
+}
+.ghost:hover { color: var(--ink); border-color: var(--ink3); }
+.wide { width: 100%; padding: 10px; }
+
+.hint { color: var(--ink3); font-size: 11.5px; margin-top: 7px; }
+.center { text-align: center; margin: 4px 0; }
+.err { color: var(--crit); font-size: 12px; margin-top: 6px; }
+.okmsg { color: var(--ok); font-size: 11.5px; margin-top: 6px; }
+
+/* Второстепенные действия строки: словами, а не значками с тултипом —
+   тот же урок, что и с меткой уровня. Отступ слева ставит их под именем,
+   а не под меткой «крит». */
+.acts { display: flex; flex-wrap: wrap; gap: 12px; margin: 5px 0 0 36px; }
+.link {
+    background: transparent; border: 0; padding: 0;
+    color: var(--ink3); font-size: 11px; font-weight: 500;
+}
+.link:hover { color: var(--acc); text-decoration: underline; }
+.link.on { color: var(--acc); }
+.link:disabled { opacity: .5; cursor: default; text-decoration: none; }
+
+ul { list-style: none; }
+li { border-bottom: 1px solid var(--line-soft); padding: 8px 0; }
+li:last-child { border-bottom: 0; padding-bottom: 2px; }
+.row { display: flex; align-items: center; gap: 10px; }
+/* Метка уровня — словом, а не 8px квадратом с тултипом: человек должен
+   видеть, что запись критичная, а не наводить мышь. */
+.tier { flex: none; align-self: flex-start; margin-top: 2px;
+    font-size: 8.5px; letter-spacing: .04em; text-transform: uppercase;
+    color: var(--ink3); min-width: 26px; }
+.tier.crit { color: var(--crit); font-weight: 600; }
+.who { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+/* Имя записи — обычным шрифтом, как в приложении. Моноширинный шире
+   пропорционального примерно на 15%: именно из-за него имена упирались
+   в край и их приходилось резать в две строки. Моно остаётся там, где
+   он честно полезен — адреса, коды, цифры отсчёта. */
+.name {
+    font-family: var(--ui); font-size: 13px; line-height: 1.35;
+    overflow: hidden; text-overflow: ellipsis;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.user { color: var(--ink3); font-size: 11px; }
+.row .fill { padding: 5px 11px; font-size: 12px; }
+
+.empty { color: var(--ink3); border: 0; }
+
+h2.second { margin-top: 12px; }
+
+/* Заголовок с действиями справа: «Вернуться на все» и «Закрыть все».
+   Кнопки-ссылки, не таблетки — они про весь раздел, а не про строку. */
+.h2row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.h2row h2 { margin-bottom: 6px; }
+.h2acts { display: flex; gap: 12px; flex: none; }
+.h2acts .link { font-size: 11px; }
+/* Крестик, закрывающий одну строку списка «вернуться». */
+.xdrop {
+    flex: none; width: 22px; height: 22px; padding: 0;
+    border: none; background: transparent; color: var(--ink3);
+    font-size: 15px; line-height: 1; cursor: pointer; border-radius: 6px;
+}
+.xdrop:hover { color: var(--ink); background: var(--surf2); }
+
+/* Отказ, о котором нельзя молчать: галочка стоит, а работать нечему. */
+.warn-box {
+    margin-bottom: 13px; padding: 10px 12px;
+    border: 1px solid var(--crit); border-radius: 10px;
+}
+.warn-box .err { margin: 0 0 9px; }
+#back-box { margin-bottom: 13px; }
+
+details { margin-top: 10px; }
+summary {
+    color: var(--ink3); cursor: pointer;
+    font-size: 11.5px; letter-spacing: .02em;
+}
+summary:hover { color: var(--ink2); }
+
+/* Поиск по хвосту волта: сотня записей глазами не разбирается. */
+#q {
+    width: 100%; margin: 8px 0 2px; padding: 7px 9px;
+    font: inherit; color: var(--ink);
+    background: var(--surf); border: 1px solid var(--line-soft); border-radius: 8px;
+}
+#q:focus { outline: none; border-color: var(--acc-dim); }
+
+footer {
+    padding: 11px 15px;
+    background: var(--surf);
+    border-top: 1px solid var(--line-soft);
+}
+.toggle {
+    display: flex; align-items: center; gap: 7px;
+    color: var(--ink3); font-size: 11.5px;
+    cursor: pointer;
+}
+footer .toggle { margin-top: 10px; }
+footer details { margin-top: 0; }
+#opts-on { color: var(--acc-dim); }
+.toggle input { accent-color: var(--acc); }
+/* Автовход — свойство автозаполнения, а не отдельная настройка: отступом
+   и говорим, что он живёт внутри него. */
+.sub { margin-left: 18px; }
+.frow { display: flex; justify-content: flex-end; margin-top: 11px; }
+
+/* «Придумать пароль» стоит слева от «Закрыть»: одна строка подвала,
+   а не новый блок — попап и так упирается в 600 точек. */
+.frow { gap: 10px; align-items: center; }
+.frow #gen { margin-right: auto; }
+#gen-pw {
+    width: 100%; margin-top: 10px; padding: 6px 8px;
+    font: 12.5px var(--mono); color: var(--ink);
+    background: var(--surf2); border: 1px solid var(--line-soft); border-radius: 6px;
+}
+#gen-box .gen-row { margin-top: 4px; justify-content: space-between; }
+#gen-note { margin: 0; }
+.empty.err { color: var(--crit); }

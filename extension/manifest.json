@@ -1,0 +1,84 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_extName__",
+  "version": "0.4.7",
+  "description": "__MSG_extDescription__",
+  "default_locale": "en",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsMRq1z14V6Oc86LFhlm9NxgR8e7OC6QAwnZl86SWhDElf2JbKYUZgbJ5KtjNiC5u3pYd5pPqGXpGeBTPOOYp8DPynWeYNY4Ju4XqHrL11VO9BEtoj/+wK/UW3BzHEmogIG8epf55yZLY2h3yDZh1Apt147yTzmNOqSWCJSXU6mHW+zmpIaV/Rdg0AJmksEcv3VIVXzzdRw+gKPb1pB7ZQOe7gGSOFqjbBgF06tWwtDwAQOvmuXnFxnTgFGyZKBH9ZVXLrRmmAFEpLH/HUmHaa/bc2YOuc+ICYLwSaCtsHiRLb/sV86nuL/7yE6tyChZLwUi5SObkKYnduPENQ+X9FwIDAQAB",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "secrets-yubikey@xfloat.example",
+      "strict_min_version": "142.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "xFloat",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "scripting",
+    "activeTab",
+    "cookies",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "all_frames": true,
+      "run_at": "document_start",
+      "world": "MAIN",
+      "js": [
+        "webauthn-page.js"
+      ]
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "all_frames": true,
+      "run_at": "document_start",
+      "js": [
+        "webauthn-cs.js"
+      ]
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "all_frames": false,
+      "run_at": "document_idle",
+      "js": [
+        "inline.js"
+      ]
+    }
+  ]
+}

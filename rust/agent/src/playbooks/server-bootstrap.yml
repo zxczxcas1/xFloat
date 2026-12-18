@@ -1,0 +1,512 @@
+# Первоначальная настройка сервера — всё, что делается всегда, одним
+# прогоном: обновления, базовые пакеты, автообновления безопасности,
+# fail2ban (свои адреса в белый список ДО включения), Docker из
+# официального репозитория, реверс-прокси на выбор, фаервол последним
+# и только под автооткатом.
+#
+# Переменные (из Vault или правкой меты):
+#   proxy              — nginx | haproxy | caddy | traefik | none
+#   trusted_addresses  — свои адреса через пробел (белый список fail2ban)
+---
+- hosts: all
+  become: true
+  vars:
+    proxy: "caddy"
+    trusted_addresses: ""
+    ssh_port: "{{ ansible_port | default(22) }}"
+    # Пользователь с sudo и входом по нашему ключу; пустое имя — не заводим.
+    # Пароль приходит из Vault (мастер прогона генерирует и сохраняет сам).
+    admin_user: ""
+    admin_password: ""
+    work_dir: ""
+    # Имя хоста; пусто — не менять.
+    new_hostname: ""
+    # ИМЯ пользователя, которого заблокировать (обычно тот, под кем
+    # заходили в первый раз, напр. "test"/"ubuntu"). Пусто — не блокируем.
+    # Блокируется ТОЛЬКО если сейчас мы зашли НЕ под ним — иначе оборвём
+    # себе текущую сессию. Порядок: новый админ доказанно входит по нашему
+    # ключу с sudo → и лишь потом блокировка.
+    lock_initial_user: ""
+    # Открытый ключ 9A — демон подставляет всегда.
+    agent_ssh_pub: ""
+
+  pre_tasks:
+    - name: Пока умеем только Debian/Ubuntu — честный отказ на другом
+      assert:
+        that: ansible_facts['os_family'] == "Debian"
+        fail_msg: "плейбук написан под Debian/Ubuntu; {{ ansible_facts['distribution'] }} пока не поддержан"
+
+  tasks:
+    # ── обновления: ВСЁ, включая ядро ──
+    - name: Обновить кэш и накатить все обновления (включая ядро)
+      apt:
+        update_cache: true
+        upgrade: full
+        cache_valid_time: 3600
+
+    - name: Нужна ли перезагрузка (новое ядро)
+      stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    - name: Нужна ли перезагрузка
+      when: reboot_flag.stat.exists
+      debug:
+        msg: "ТРЕБУЕТСЯ ПЕРЕЗАГРУЗКА (обновлено ядро) — сервер сам не перезагружаем, это решение владельца"
+
+    - name: Базовые пакеты
+      apt:
+        state: present
+        name:
+          - curl
+          - git
+          - htop
+          - vim
+          - ufw
+          - fail2ban
+          - at
+          - ca-certificates
+          - gnupg
+          - python3-apt
+          - python3-debian
+          - unattended-upgrades
+
+    - name: Служба atd запущена (автооткат фаервола)
+      service:
+        name: atd
+        state: started
+        enabled: true
+      # в сухом прогоне пакета at ещё нет — службы тоже; apply строгий
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Автообновления безопасности включены
+      copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: "0644"
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+
+    # ── диск: раздел и ФС растягиваются на всю неразмеченную область ──
+    # Классика Ubuntu Server: LVM-том на полдиска. Расширение корня
+    # безопасно (только добавляет место) — делаем сами, отчёт честный.
+    - name: Утилиты разметки
+      apt:
+        state: present
+        name: [cloud-guest-utils, gdisk]
+
+    - name: Корневое устройство
+      shell: findmnt -n -o SOURCE /
+      register: root_src
+      changed_when: false
+
+    - name: Растянуть раздел и ФС (включая LVM)
+      shell: |
+        set -e
+        SRC="{{ root_src.stdout | default('') }}"
+        if [ -e "/dev/mapper/$(basename "$SRC")" ] || echo "$SRC" | grep -q "^/dev/mapper/"; then
+          # LVM: раздел PV → pvresize → LV на всё свободное → ФС
+          # Идём ОТ КОРНЯ: head -1 брал первый попавшийся PV/LV, и на
+          # сервере с отдельным томом под данные расширялся не тот.
+          LV=$(lvs --noheadings -o lv_path,lv_dm_path 2>/dev/null \
+               | awk -v s="$SRC" '$2==s || $1==s {print $1}' | tr -d " ")
+          [ -n "$LV" ] || LV="$SRC"
+          VG=$(lvs --noheadings -o vg_name "$LV" 2>/dev/null | tr -d " ")
+          PV=$(pvs --noheadings -o pv_name,vg_name 2>/dev/null \
+               | awk -v v="$VG" '$2==v {print $1; exit}')
+          [ -n "$PV" ] || { echo "no-lvm-pv"; exit 0; }
+          DISK=$(lsblk -no pkname "$PV" | head -1); PARTNUM=$(echo "$PV" | grep -o "[0-9]*$")
+          growpart "/dev/$DISK" "$PARTNUM" 2>&1 | grep -v NOCHANGE || true
+          pvresize "$PV" >/dev/null
+          lvextend -l +100%FREE "$LV" 2>&1 | grep -v "matches existing size" || true
+        else
+          DISK=$(lsblk -no pkname "$SRC" | head -1); PARTNUM=$(echo "$SRC" | grep -o "[0-9]*$")
+          growpart "/dev/$DISK" "$PARTNUM" 2>&1 | grep -v NOCHANGE || true
+        fi
+        FS=$(findmnt -n -o FSTYPE /)
+        case "$FS" in
+          ext4) resize2fs "$SRC" 2>&1 | tail -1 ;;
+          xfs) xfs_growfs / 2>&1 | tail -1 ;;
+        esac
+      register: grow
+      changed_when: "'resized' in grow.stdout or 'changed' in grow.stdout"
+
+    - name: Место на корневом разделе (после)
+      shell: df -h / | tail -1
+      register: df_root
+      changed_when: false
+
+    - name: Место на корневом разделе (до)
+      debug:
+        msg: "{{ df_root.stdout | default('(предпросмотр)') }}"
+
+    # ── fail2ban: белый список ДО включения ──
+    - name: Fail2ban — белый список своих адресов
+      copy:
+        dest: /etc/fail2ban/jail.d/00-ignoreip.local
+        mode: "0644"
+        content: |
+          [DEFAULT]
+          ignoreip = 127.0.0.1/8 ::1 {{ trusted_addresses }}
+      notify: Перезапустить fail2ban
+
+    - name: Fail2ban — джейл sshd
+      copy:
+        dest: /etc/fail2ban/jail.d/10-sshd.local
+        mode: "0644"
+        content: |
+          [sshd]
+          enabled = true
+          maxretry = 5
+          bantime = 1h
+          findtime = 10m
+      notify: Перезапустить fail2ban
+
+    - name: Fail2ban запущен и включён
+      service:
+        name: fail2ban
+        state: started
+        enabled: true
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    # ── Docker из официального репозитория ──
+    # На чистом Debian каталога /etc/apt/keyrings нет — get_url его не
+    # создаёт, и задача падала.
+    - name: Каталог ключей apt
+      file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Ключ репозитория Docker
+      get_url:
+        url: https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Репозиторий Docker (deb822 — apt_repository уходит в 2.25)
+      deb822_repository:
+        name: docker
+        types: deb
+        uris: https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}
+        suites: "{{ ansible_facts['distribution_release'] }}"
+        components: stable
+        architectures: "{{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}"
+        signed_by: /etc/apt/keyrings/docker.asc
+
+    - name: Старый формат репозитория Docker — убрать (жил до deb822)
+      file:
+        path: /etc/apt/sources.list.d/docker.list
+        state: absent
+
+    - name: Docker и compose-плагин
+      apt:
+        update_cache: true
+        state: present
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+      # в сухом прогоне репозиторий реально не добавлен — пакетов «нет»
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Docker запущен и включён
+      service:
+        name: docker
+        state: started
+        enabled: true
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    # ── реверс-прокси на выбор ──
+    # Задачи с именами: безымянные показывались в «что изменилось» как
+    # «apt» и «service» (ревизия).
+    - name: Прокси nginx
+      when: proxy == "nginx"
+      block:
+        - name: Установить nginx
+          apt:
+            name: nginx
+            state: present
+        - name: Запустить nginx и включить автозапуск
+          service:
+            name: nginx
+            state: started
+            enabled: true
+          ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Прокси haproxy
+      when: proxy == "haproxy"
+      block:
+        - name: Установить haproxy
+          apt:
+            name: haproxy
+            state: present
+        - name: Запустить haproxy и включить автозапуск
+          service:
+            name: haproxy
+            state: started
+            enabled: true
+          ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Прокси caddy (официальный репозиторий)
+      when: proxy == "caddy"
+      block:
+        - name: Ключ репозитория Caddy
+          get_url:
+            url: https://dl.cloudsmith.io/public/caddy/stable/gpg.key
+            dest: /etc/apt/keyrings/caddy.asc
+            mode: "0644"
+        - name: Репозиторий Caddy (deb822)
+          deb822_repository:
+            name: caddy
+            types: deb
+            uris: https://dl.cloudsmith.io/public/caddy/stable/deb/debian
+            suites: any-version
+            components: main
+            signed_by: /etc/apt/keyrings/caddy.asc
+        - name: Старый формат репозитория Caddy — убрать
+          file:
+            path: /etc/apt/sources.list.d/caddy.list
+            state: absent
+        - name: Установить caddy
+          apt:
+            update_cache: true
+            name: caddy
+            state: present
+          ignore_errors: "{{ ansible_check_mode }}"
+        - name: Запустить caddy и включить автозапуск
+          service:
+            name: caddy
+            state: started
+            enabled: true
+          ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Прокси traefik (контейнером — docker уже стоит)
+      when: proxy == "traefik"
+      block:
+        - name: Статическая конфигурация traefik
+          copy:
+            dest: /opt/traefik/traefik.yml
+            mode: "0644"
+            content: |
+              entryPoints:
+                web:
+                  address: ":80"
+                websecure:
+                  address: ":443"
+              providers:
+                docker:
+                  exposedByDefault: false
+          register: traefik_cfg
+
+    - name: traefik — пересоздать при смене конфигурации
+      when: proxy == "traefik" and traefik_cfg is changed
+      shell: docker rm -f traefik 2>/dev/null || true
+      changed_when: true
+
+    - name: traefik — контейнер запущен
+      when: proxy == "traefik"
+      shell: |
+        docker container inspect traefik >/dev/null 2>&1 && echo present || {
+          docker run -d --name traefik --restart unless-stopped \
+            -p 80:80 -p 443:443 \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            -v /opt/traefik/traefik.yml:/etc/traefik/traefik.yml:ro \
+            traefik:v3.1 && echo started; }
+      register: traefik_run
+      changed_when: "'started' in traefik_run.stdout"
+
+    # ── пользователь с sudo и рабочая папка ──
+    - name: Пользователь, sudo, вход по нашему ключу
+      when: admin_user | length > 0
+      block:
+        - name: Завести пользователя
+          user:
+            name: "{{ admin_user }}"
+            shell: /bin/bash
+            groups: sudo
+            append: true
+          register: admin_created
+
+        - name: Наш ключ 9A в authorized_keys
+          ansible.posix.authorized_key:
+            user: "{{ admin_user }}"
+            key: "{{ agent_ssh_pub }}"
+          when: agent_ssh_pub | length > 0
+
+        # Пароль — модулем user и ХЕШЕМ: chpasswd получал его в argv, а
+        # argv виден в ps любому пользователю сервера (ревизия).
+        - name: Пароль — только при создании (идемпотентно)
+          when: admin_created is changed and admin_password | length > 0
+          user:
+            name: "{{ admin_user }}"
+            password: "{{ admin_password | password_hash('sha512') }}"
+          no_log: true
+
+        - name: passwordless sudo для нового админа (вход по карте, не по паролю)
+          copy:
+            dest: "/etc/sudoers.d/90-{{ admin_user }}"
+            mode: "0440"
+            content: "{{ admin_user }} ALL=(ALL) NOPASSWD:ALL\n"
+            validate: "visudo -cf %s"
+
+    - name: Рабочая папка
+      when: work_dir | length > 0
+      file:
+        path: "{{ work_dir }}"
+        state: directory
+        owner: "{{ admin_user if admin_user | length > 0 else 'root' }}"
+        mode: "0755"
+
+    # ── имя хоста ──
+    - name: Имя хоста
+      when: new_hostname | length > 0
+      hostname:
+        name: "{{ new_hostname }}"
+
+    - name: Имя хоста в /etc/hosts
+      when: new_hostname | length > 0
+      lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1'
+        line: "127.0.1.1 {{ new_hostname }}"
+
+    # ── фаервол ПОСЛЕДНИМ и только под автооткатом ──
+    - name: Разрешить SSH — до включения
+      community.general.ufw:
+        rule: allow
+        port: "{{ ssh_port }}"
+        proto: tcp
+
+    - name: Разрешить 80 и 443 (есть прокси)
+      when: proxy != "none"
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: ["80", "443"]
+
+    - name: Автооткат по таймеру — до включения
+      shell: |
+        echo 'ufw --force disable' | at now + 5 minutes 2>&1 \
+          | awk '/^job/{print $2}' > /run/secrets-agent-fw-rollback
+      changed_when: true
+
+    - name: Включить ufw (deny входящие по умолчанию)
+      community.general.ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    - name: Соединение пережило включение — снять автооткат
+      shell: |
+        atrm "$(cat /run/secrets-agent-fw-rollback)" && rm -f /run/secrets-agent-fw-rollback
+      changed_when: true
+
+    # ── ПРОВЕРКИ: не «поставили», а «работает» ──
+    - name: Дать хендлерам отработать
+      meta: flush_handlers
+
+    - name: ПРОВЕРКА · службы активны
+      command: systemctl is-active {{ item }}
+      loop: "{{ ['fail2ban', 'docker', 'atd'] + ([proxy] if proxy in ['nginx','haproxy','caddy'] else []) }}"
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · джейл sshd работает
+      shell: fail2ban-client status sshd | grep -q "Currently banned"
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · docker отвечает
+      shell: docker info >/dev/null
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · ufw активен и SSH разрешён
+      shell: ufw status | grep -q "^Status. active" && ufw status | grep -q "{{ ssh_port }}/tcp"
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · прокси слушает 80
+      when: proxy != "none"
+      shell: ss -tln | grep -q ":80 "
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · пользователь существует и в sudo
+      when: admin_user | length > 0
+      shell: id -nG "{{ admin_user }}" | grep -qw sudo
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    # ── блокировка исходного пользователя — САМЫМ ПОСЛЕДНИМ и только
+    # после ДОКАЗАННОГО входа новым админом по НАШЕМУ ключу с sudo.
+    # Не запираемся: блокируем ТОЛЬКО указанное имя и ТОЛЬКО если сейчас
+    # мы зашли НЕ под ним. root не трогаем — он системный. ──
+    - name: Блокировка исходного пользователя (безопасно)
+      when:
+        - lock_initial_user | length > 0
+        - lock_initial_user != "root"
+        - lock_initial_user != ansible_user
+        - admin_user | length > 0
+        - not ansible_check_mode
+      block:
+        - name: Такой пользователь вообще есть?
+          getent:
+            database: passwd
+            key: "{{ lock_initial_user }}"
+          register: victim
+          failed_when: false
+
+        # Гарантия входа новым админом — проверками НА СЕРВЕРЕ (без ssh
+        # с localhost, который лез бы на сам мак): наш ключ 9A лежит в его
+        # authorized_keys И у него беспарольный sudo. Оба факта = вход
+        # нашим ключом с sudo работает; можно блокировать исходного.
+        - name: Каталог нового админа
+          when: victim.ansible_facts.getent_passwd[lock_initial_user] is defined
+          getent:
+            database: passwd
+            key: "{{ admin_user }}"
+          register: adm
+
+        - name: Гарантия · наш ключ в authorized_keys нового админа
+          when: victim.ansible_facts.getent_passwd[lock_initial_user] is defined
+                and agent_ssh_pub | length > 0
+          ansible.builtin.command:
+            cmd: "grep -qF '{{ agent_ssh_pub.split()[1] }}' {{ adm.ansible_facts.getent_passwd[admin_user][4] }}/.ssh/authorized_keys"
+          changed_when: false
+
+        - name: Гарантия · у нового админа беспарольный sudo
+          when: victim.ansible_facts.getent_passwd[lock_initial_user] is defined
+          command: "runuser -u {{ admin_user }} -- sudo -n true"
+          changed_when: false
+
+        - name: Заблокировать пароль исходного, вынуть из sudo, закрыть шелл
+          when: victim.ansible_facts.getent_passwd[lock_initial_user] is defined
+          shell: |
+            usermod -L "{{ lock_initial_user }}"
+            usermod -s /usr/sbin/nologin "{{ lock_initial_user }}"
+            gpasswd -d "{{ lock_initial_user }}" sudo 2>/dev/null || true
+            rm -f "/etc/sudoers.d/90-{{ lock_initial_user }}-nopasswd" "/etc/sudoers.d/90-{{ lock_initial_user }}"
+          changed_when: true
+
+        - name: ПРОВЕРКА · исходный больше не входит паролем
+          when: victim.ansible_facts.getent_passwd[lock_initial_user] is defined
+          shell: passwd -S "{{ lock_initial_user }}" | grep -qE " L | LK "
+          changed_when: false
+
+        - name: Итог блокировки
+          when: victim.ansible_facts.getent_passwd[lock_initial_user] is defined
+          debug:
+            msg: >-
+              «{{ lock_initial_user }}» заблокирован. Ходите на сервер как
+              {{ admin_user }} нашим ключом; в целях плейбуков user — {{ admin_user }}.
+
+  handlers:
+    - name: Перезапустить fail2ban
+      service:
+        name: fail2ban
+        state: restarted
+      ignore_errors: "{{ ansible_check_mode }}"

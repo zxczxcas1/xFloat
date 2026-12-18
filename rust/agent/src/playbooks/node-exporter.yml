@@ -1,0 +1,48 @@
+---
+- hosts: all
+  become: true
+  vars:
+    trusted_addresses: ""
+
+  tasks:
+    - name: Установить node_exporter
+      package:
+        name: prometheus-node-exporter
+        state: present
+
+    # Без белого списка слушаем ТОЛЬКО localhost: раньше exporter висел
+    # на 0.0.0.0, фаервол — отдельная ручная операция, и «наружу не
+    # открывается» из описания было ложью (ревизия).
+    - name: Слушать только localhost, пока не задан белый список
+      copy:
+        dest: /etc/default/prometheus-node-exporter
+        mode: "0644"
+        content: |
+          ARGS="--web.listen-address={{ '0.0.0.0:9100' if trusted_addresses | length > 0 else '127.0.0.1:9100' }}"
+      register: nexp_args
+
+    - name: Служба запущена и включена
+      service:
+        name: prometheus-node-exporter
+        state: "{{ 'restarted' if nexp_args is changed else 'started' }}"
+        enabled: true
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Разрешить 9100 только своим адресам (если заданы)
+      when: trusted_addresses | length > 0 and ansible_facts['os_family'] == "Debian"
+      community.general.ufw:
+        rule: allow
+        port: "9100"
+        proto: tcp
+        src: "{{ item }}"
+      loop: "{{ trusted_addresses.split() }}"
+
+    - name: Метрики отвечают локально
+      shell: curl -s --max-time 5 http://127.0.0.1:9100/metrics | head -1
+      register: metrics
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Первая строка метрик
+      debug:
+        msg: "{{ metrics.stdout | default('—') }}"

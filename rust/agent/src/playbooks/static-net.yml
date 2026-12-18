@@ -1,0 +1,100 @@
+# Статическая сеть (netplan): IP, шлюз, DNS — параметры мастера.
+# ЕДИНСТВЕННЫЙ плейбук, способный отрезать сервер от сети, поэтому:
+#   1. бэкап текущего netplan;
+#   2. автооткат по at через 3 минуты — вернёт старую сеть сам;
+#   3. применение ОТЛОЖЕННО (systemd-run +2с), чтобы ansible вышел чисто;
+#   4. подтверждение — ВТОРЫМ прогоном «static-net-confirm» на НОВЫЙ
+#      адрес: он снимает откат и делает проверки. Не успели за 3 минуты —
+#      сеть вернулась, ничего не потеряно.
+#
+# Переменные (мастер): static_ip (CIDR, напр. 192.0.2.50/24),
+# gateway, dns (через пробел), iface (пусто — определить по маршруту).
+---
+- hosts: all
+  become: true
+  vars:
+    static_ip: ""
+    gateway: ""
+    dns: "1.1.1.1 8.8.8.8"
+    iface: ""
+
+  pre_tasks:
+    - name: Параметры обязательны
+      assert:
+        that:
+          - static_ip | length > 0
+          - gateway | length > 0
+        fail_msg: "нужны static_ip (CIDR) и gateway — задаются в мастере прогона"
+
+  tasks:
+    - name: Пакет at (автооткат)
+      apt:
+        name: at
+        state: present
+
+    - name: Служба atd
+      service:
+        name: atd
+        state: started
+        enabled: true
+
+    - name: Интерфейс по умолчанию (если не задан)
+      when: iface | length == 0
+      shell: ip route show default | awk '{print $5; exit}'
+      register: def_iface
+      changed_when: false
+
+    - name: Итоговый интерфейс
+      set_fact:
+        net_iface: "{{ iface if iface | length > 0 else (def_iface.stdout | default('')) }}"
+
+    # Бэкап делается ОДИН раз: повторный прогон копировал в «бэкап» уже
+    # новую статику, и автооткат возвращал её же — страховка исчезала.
+    - name: Бэкап текущего netplan (однократно)
+      shell: |
+        mkdir -p /root/netplan-backup
+        cp -a /etc/netplan/. /root/netplan-backup/
+      args:
+        creates: /root/netplan-backup
+      changed_when: true
+
+    - name: Новый netplan (статический)
+      copy:
+        dest: /etc/netplan/99-xfloat-static.yaml
+        mode: "0600"
+        content: |
+          network:
+            version: 2
+            ethernets:
+              {{ net_iface }}:
+                dhcp4: false
+                addresses: ["{{ static_ip }}"]
+                routes:
+                  - to: default
+                    via: {{ gateway }}
+                nameservers:
+                  addresses: [{{ dns.split() | join(', ') }}]
+
+    - name: Автооткат через 3 минуты (снимет confirm)
+      shell: |
+        cat > /root/netplan-rollback.sh <<'RB'
+        #!/bin/sh
+        rm -f /etc/netplan/99-xfloat-static.yaml
+        cp -a /root/netplan-backup/. /etc/netplan/
+        netplan apply
+        RB
+        chmod +x /root/netplan-rollback.sh
+        echo /root/netplan-rollback.sh | at now + 3 minutes 2>&1 \
+          | awk '/^job/{print $2}' > /run/xfloat-net-rollback
+      changed_when: true
+
+    - name: Применить сеть ОТЛОЖЕННО (ansible успевает выйти чисто)
+      shell: systemd-run --on-active=2 /usr/sbin/netplan apply
+      changed_when: true
+
+    - name: Что дальше
+      debug:
+        msg: >-
+          Через 2 секунды адрес станет {{ static_ip }}. Смените цель на
+          новый IP и прогоните «static-net-confirm» В ТЕЧЕНИЕ 3 МИНУТ —
+          иначе сеть откатится сама.

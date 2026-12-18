@@ -1,0 +1,34 @@
+# Секреты — никогда в git
+.secrets/
+*.key
+*.pem
+!docs/**/*.pem
+pin.blob
+recovery-*.txt
+
+# Сборка
+target/
+dist/
+# Кроме подписанного Mozilla расширения: без него Firefox не ставит
+# ничего вовсе, и на чистой машине человеку нечего открывать.
+!extension/dist/
+!extension/dist/*.xpi
+node_modules/
+*.app
+*.dmg
+
+# Локальное
+.DS_Store
+.env
+.project.env
+
+# Rust
+rust/target/
+build/
+# Снимки экранов из обхода — воспроизводятся командой, в репозитории не нужны
+app/build/
+
+# Общий токен обновлений. Кладётся в пакет при сборке из секрета CI и в
+# репозитории не лежит никогда — ни как файл, ни как заготовка.
+update-token
+usr/share/xfloat/update-token

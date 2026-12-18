@@ -1,0 +1,185 @@
+[package]
+name = "agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Демон аппаратного агента секретов"
+# Второй бинарь (src/bin/xfloat-agentw.rs) — сторож службы на Windows;
+# `cargo run` по умолчанию — сама служба, как и было.
+default-run = "agent"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+# Говорим с PIV напрямую по PC/SC — без PKCS#11-модуля.
+# На macOS это снимает зависимость от libykcs11 и opensc.
+# Фича untested открывает fetch_object/save_object/change_pin — у крейта
+# нет CI на живом железе, поэтому операции проверяются запуском на ключе.
+yubikey = { version = "0.8", features = ["untested"] }
+# Только ради Disposition::LeaveCard: временные соединения второго ключа
+# закрываем БЕЗ сброса карты — сброс глобален и снял бы проверку PIN
+# у живой сессии демона. Версия та же, что внутри крейта yubikey.
+pcsc = "2"
+
+aes-gcm = "0.10"
+# ECDH на карте + HKDF: обёртка DEK без набивки, которую пришлось бы
+# реализовывать самим. EUCLEAK (YSA-2024-03) бьёт только по ECDSA-подписи,
+# выработку общего ключа не затрагивает — эллиптика здесь безопасна
+# на любой прошивке.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdh"] }
+hkdf = "0.12"
+sha2 = "0.10"
+# TOTP (RFC 6238): коды двухфакторки из секретов волта. SHA-1 здесь —
+# требование стандарта TOTP, а не наш выбор для криптографии хранения.
+hmac = "0.12"
+sha1 = "0.10"
+# Оценка стойкости пароля как у Bitwarden: словари частых паролей,
+# клавиатурные и повторяющиеся паттерны, leet-замены. Считает офлайн.
+zxcvbn = "3"
+data-encoding = "2"
+rand = "0.8"
+brotli = "7"
+base64 = "0.22"
+# PIN больше не приходит аргументом: аргументы видны всей системе в ps.
+rpassword = "7"
+libc = "0.2"
+# Проверка подписи хост-ключа в session-bind@openssh.com: разбор ключа и
+# подписи в проводном формате SSH плюс верификация всех реальных алгоритмов
+# хост-ключей. Верификация — операция на ОТКРЫТОМ ключе: требований
+# постоянного времени, из-за которых мы избегали крейта rsa в хранилище,
+# здесь нет.
+ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "p384", "p521", "rsa", "rand_core"] }
+signature = "2" # трейт Verifier — той же линии, что реализует ssh-key
+# Подпись rsa-sha2-256 закрытым ключом входа (sshkey.rs): ssh-key умеет
+# только SHA-512. Та же версия, что уже едет внутри ssh-key.
+rsa = "0.9"
+# Ключ восстановления из бумажной фразы: Argon2id поверх 256 бит.
+argon2 = "0.5"
+# 24 слова = 256 бит; стандартный список, без неоднозначных символов.
+bip39 = { version = "2", default-features = false, features = ["std"] }
+# Самоподписанный cert в слот 9A, чтобы macOS увидел карту как личность.
+x509-cert = "0.2"
+der = "0.7"
+# Рутокен/KazToken (фаза 7): их язык — PKCS#11, вендорская библиотека
+# грузится в рантайме (у кого её нет — просто нет и Рутокена).
+libloading = "0.8"
+# Инвентаризация passkey прямо с токена (CTAP2 credential management) —
+# то, чего не показывает ни один парольный менеджер (ARCHITECTURE §2).
+ctap-hid-fido2 = "3.5.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+imap = { version = "3.0.0-alpha.15", default-features = false }
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "rustls", "ring", "rustls-platform-verifier"] }
+# Разбор писем: MIME, кодировки заголовков (RFC 2047), windows-1251/koi8-r,
+# HTML → текст. Без него пришлось бы писать свой парсер MIME.
+mail-parser = "0.11"
+# Exchange по EWS (mail_ews.rs): ответы SOAP. Только чтение XML, без
+# зависимостей и без DTD — сущности-бомбы и внешние ссылки не проходят.
+roxmltree = "0.21"
+
+# Проверка подписи процесса (SecCode) — только macOS; на Linux вместо
+# подписи журналируется путь исполняемого файла из /proc.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+
+# Windows: буфер обмена без истории (Win+V) и облака, pid собеседника по
+# таблице TCP, путь exe процесса, отцепиться от консоли. Только системные
+# вызовы — та же линия windows-sys, что уже едет внутри зависимостей.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Threading",
+  "Win32_System_Console",
+  # Закалка службы: дамп без кучи, без окна «отправить отчёт».
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_ErrorReporting",
+  "Win32_System_SystemInformation",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_RemoteDesktop",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  # ssh-agent на своём именованном канале (ACL — только этот человек),
+  # мост браузера (ключи реестра NativeMessagingHosts), команды модели в
+  # Job Object (kill-on-close, без выхода из задания, без буфера обмена).
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_JobObjects",
+  "Win32_System_Registry",
+  "Win32_System_LibraryLoader",
+  # Командная строка клиента ssh-agent (куда он идёт) — для журнала.
+  "Wdk_System_Threading",
+] }
+
+# ── Linux-пакеты: deb (Ubuntu/Pop!_OS) и rpm (Fedora) ──
+# Бинарь в пакете называется xfloat-agent: имя `agent` в /usr/bin
+# было бы захватом чужого пространства имён.
+[package.metadata.deb]
+name = "xfloat-agent"
+depends = "pcscd, libpcsclite1, libccid"
+extended-description = "xFloat — аппаратный агент секретов: волт на YubiKey (PIV), демон, ssh-agent, TOTP, плейбуки."
+# postinst включает user-юнит для всех сеансов: автозапуск должен
+# появляться от установки пакета, а не от скрипта-обёртки вокруг неё.
+maintainer-scripts = "packaging/"
+assets = [
+  ["target/release/agent", "usr/bin/xfloat-agent", "755"],
+  # Юнит демона едет в пакете. Пользовательский: карта, волт и буфер
+  # живут в сеансе человека, а не в системном контексте.
+  ["packaging/secrets-yubikey.service", "usr/lib/systemd/user/secrets-yubikey.service", "644"],
+  # Потолок memlock для user-менеджера: без него LimitMEMLOCK=infinity в
+  # пользовательском юните молча упирается в hard-limit user@.service.
+  ["packaging/user-memlock.conf", "etc/systemd/system/user@.service.d/xfloat-memlock.conf", "644"],
+  # Помощник установки обновлений (pkexec): сверяет подпись релиза от root.
+  ["packaging/xfloat-install-update", "usr/libexec/xfloat/xfloat-install-update", "755"],
+  # Расширение браузера. Ставить его программно браузер не даёт (нужна
+  # публикация в сторе), поэтому человеку показывают ПАПКУ и он выбирает
+  # её сам — а значит папка обязана приехать вместе с пакетом. Путь
+  # ровно тот, где её ищет readiness.rs::extension_dir.
+  ["../../extension/manifest.json", "usr/share/xfloat/extension/", "644"],
+  ["../../extension/background.js", "usr/share/xfloat/extension/", "644"],
+  ["../../extension/popup.html", "usr/share/xfloat/extension/", "644"],
+  ["../../extension/popup.css", "usr/share/xfloat/extension/", "644"],
+  ["../../extension/popup.js", "usr/share/xfloat/extension/", "644"],
+  ["../../extension/icons/*", "usr/share/xfloat/extension/icons/", "644"],
+  ["../../extension/fonts/*", "usr/share/xfloat/extension/fonts/", "644"],
+  # Подписанный Mozilla файл: Firefox неподписанное не ставит вовсе, а
+  # подписанное ставит навсегда одним нажатием — если открыть файл им
+  # самим. Кнопка в готовности так и делает, но открывать ей нечего,
+  # если файл не приехал вместе с пакетом.
+  ["../../extension/dist/*.xpi", "usr/share/xfloat/extension/dist/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "xfloat-agent"
+post_install_script = "systemctl --global enable secrets-yubikey.service >/dev/null 2>&1 || true"
+assets = [
+  { source = "target/release/agent", dest = "/usr/bin/xfloat-agent", mode = "755" },
+  # Юнит демона — см. пояснение в metadata.deb выше.
+  { source = "packaging/secrets-yubikey.service", dest = "/usr/lib/systemd/user/secrets-yubikey.service", mode = "644" },
+  { source = "packaging/user-memlock.conf", dest = "/etc/systemd/system/user@.service.d/xfloat-memlock.conf", mode = "644" },
+  { source = "packaging/xfloat-install-update", dest = "/usr/libexec/xfloat/xfloat-install-update", mode = "755" },
+  # Расширение — см. пояснение в metadata.deb выше.
+  { source = "../../extension/manifest.json", dest = "/usr/share/xfloat/extension/manifest.json", mode = "644" },
+  { source = "../../extension/background.js", dest = "/usr/share/xfloat/extension/background.js", mode = "644" },
+  { source = "../../extension/popup.html", dest = "/usr/share/xfloat/extension/popup.html", mode = "644" },
+  { source = "../../extension/popup.css", dest = "/usr/share/xfloat/extension/popup.css", mode = "644" },
+  { source = "../../extension/popup.js", dest = "/usr/share/xfloat/extension/popup.js", mode = "644" },
+  { source = "../../extension/icons/*", dest = "/usr/share/xfloat/extension/icons/", mode = "644" },
+  { source = "../../extension/fonts/*", dest = "/usr/share/xfloat/extension/fonts/", mode = "644" },
+  # Подписанный файл — см. пояснение в metadata.deb выше.
+  { source = "../../extension/dist/*.xpi", dest = "/usr/share/xfloat/extension/dist/", mode = "644" },
+]
+[package.metadata.generate-rpm.requires]
+pcsc-lite = "*"
+ccid = "*"
