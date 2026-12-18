@@ -5,6 +5,35 @@
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Only the latest releases are listed here.
 
+## [0.4.59] — 2026-12-19
+
+### Added
+- **Browser extension:** an xFloat icon in login fields to pick the
+  site's record; "Save to xFloat?" after signing in or up on a new site
+  (new records go to the "Inbox" folder, critical ones are never touched);
+  a password generator; English and Russian by the browser language.
+- **Mail in Communication:** the mailbox password is entered right in the
+  form and the record is created by itself. Icons: Gmail, other mail —
+  envelope, Telegram — plane.
+- **Tokens:** an optional "Account" instead of a login; an "Expires" date
+  with a reminder 14 days ahead; expiry and usage in the API tab.
+- **Sync conflicts** show where the other version came from (git, key,
+  file), when each was edited and what differs.
+- **Help** rewritten for the current tabs.
+- **Updates come from GitHub** — public releases, no token needed. Release
+  signatures are checked as before.
+
+### Fixed
+- Sync could lose a password: editing a login password did not move the
+  record's edit time, so sync took its own older version for a foreign
+  one. Records now carry their own edit stamp; stale conflicts are dropped.
+- Two syncs at once no longer get in each other's way.
+- The extension saw no records after an xFloat update: the browser bridge
+  stayed old. It now restarts by itself.
+- The window is no wider than its content.
+- `xfloat_put_secret` signs in to a server with a key when password login
+  is closed.
+
 ## [0.4.58] — 2026-12-18
 
 ### Added
@@ -60,6 +89,32 @@ Only the latest releases are listed here.
 - Linux: the tray icon on GNOME, COSMIC and Unity.
 
 ## По-русски
+
+### [0.4.59] — 2026-12-19
+
+**Добавлено**
+- **Расширение браузера:** значок xFloat в полях входа с выбором записи
+  сайта; «Сохранить в xFloat?» после входа или регистрации на новом сайте
+  (новые записи — в папку «Входящие», критичные не трогаются); генератор
+  паролей; русский и английский по языку браузера.
+- **Почта в «Связи»:** пароль ящика вписывается прямо в форме, запись
+  заводится сама. Значки: Gmail, конверт, самолётик Telegram.
+- **Токены:** необязательный «Аккаунт» вместо логина; срок «Истекает» с
+  напоминанием за 14 дней; срок и где используется — во вкладке API.
+- **Конфликты синхронизации** показывают, откуда другая версия, когда
+  правили каждую и чем они отличаются.
+- **Справка** переписана по нынешним вкладкам.
+- **Обновления — с GitHub**, без токена; подпись выпусков проверяется, как
+  прежде.
+
+**Исправлено**
+- Синхронизация могла потерять пароль: теперь у записи своя отметка
+  правки, устаревший конфликт отбрасывается.
+- Две синхронизации одновременно больше не мешают друг другу.
+- Расширение не видело записей после обновления xFloat — мост браузера
+  теперь перезапускается сам.
+- Окно не шире содержимого.
+- `xfloat_put_secret` входит на сервер ключом, если вход паролем закрыт.
 
 ### [0.4.58] — 2026-12-18
 
