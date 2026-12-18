@@ -558,6 +558,7 @@ fn tools() -> Value {
                 "access": {"type": "string", "description": "id входа этой записи, если их несколько"},
                 "server": {"type": "string", "description": "Запись сервера, КУДА кладём (вход — как у xfloat_ssh)"},
                 "server_access": {"type": "string"},
+                "method": {"type": "string", "enum": ["auto", "key", "password"], "description": "Как входить на сервер — как у xfloat_ssh; по умолчанию auto. key — если вход паролем на сервере закрыт"},
                 "path": {"type": "string", "description": "Полный путь на сервере: /… или ~/…"},
                 "mode": {"type": "string", "description": "Права, по умолчанию 600"},
                 "sudo": {"type": "boolean", "description": "Писать через sudo (системный каталог); пароль подаст xFloat"},
@@ -1533,7 +1534,7 @@ fn call_tool(name: &str, a: &Value) -> Value {
             _ => fail("нужны person и pubkey".into()),
         },
         "xfloat_put_secret" => match (s("record"), s("server"), s("path")) {
-            (Some(r), Some(sv), Some(pth)) => put_secret(&r, s("access"), &sv, s("server_access"), &pth,
+            (Some(r), Some(sv), Some(pth)) => put_secret(&r, s("access"), &sv, s("server_access"), s("method"), &pth,
                 &s("mode").unwrap_or_default(), a.get("sudo").and_then(Value::as_bool) == Some(true), s("via"),
                 a.get("newline").and_then(Value::as_bool) == Some(true)),
             _ => fail("нужны record, server и path".into()),
@@ -2596,7 +2597,7 @@ fn scp_from(ssh: &Command, local: &str, remote: &str, upload: bool) -> Result<Co
 
 #[allow(clippy::too_many_arguments)]
 fn put_secret(record: &str, access: Option<String>, server: &str, server_access: Option<String>,
-              path: &str, mode: &str, sudo: bool, via: Option<String>, newline: bool) -> Value {
+              method: Option<String>, path: &str, mode: &str, sudo: bool, via: Option<String>, newline: bool) -> Value {
     let path = path.trim();
     if !(path.starts_with('/') || path.starts_with("~/")) || path.contains('\n') || path.len() > 300 {
         return fail("path — полный путь на сервере (/… или ~/…)".into());
@@ -2617,7 +2618,7 @@ fn put_secret(record: &str, access: Option<String>, server: &str, server_access:
     // ~/ — домашняя папка на сервере: в кавычках не раскрылась бы.
     let q = if let Some(rest) = path.strip_prefix("~/") { format!("\"$HOME\"/{}", sh_quote(rest)) } else { sh_quote(path) };
     let cmd = format!("umask 077 && cat > {q} && chmod {mode} {q} && echo записано: $(wc -c < {q}) байт");
-    let mut p = match ssh_plan(server, &cmd, server_access, None, sudo, via) {
+    let mut p = match ssh_plan(server, &cmd, server_access, method, sudo, via) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };

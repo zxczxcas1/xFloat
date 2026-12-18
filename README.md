@@ -12,6 +12,32 @@ services, and their colleagues. Runs on macOS, Linux and Windows.
 
 Website and downloads: **[xfloat.code-nox.com](https://xfloat.code-nox.com)**.
 
+## Highlights
+
+- **One click — and you are in.** «Sign in» opens the right program already
+  signed in: browser with the form filled and sent, SSH terminal, Remote
+  Desktop, SMB share, SFTP, Winbox. Nothing to copy or paste.
+- **AI agents use secrets but never see them.** Claude Code and others
+  sign in to servers, run commands, read mail and Telegram through
+  xFloat — the password itself never reaches the agent. Access is only
+  what you granted, for a set time, and every action is in your journal.
+- **Pull the key — and you are signed out.** Sessions of your sites are
+  dropped the moment the key leaves the computer.
+- **Critical secrets need a touch** of the key (or a «yes» from your phone
+  in Telegram) every time.
+- **Password health check:** weak, reused, leaked (checked privately
+  against known breaches) and long-unchanged passwords, with change-by
+  dates and reminders.
+- **Passwords change in one click** on Linux, PostgreSQL, Forgejo, Proxmox
+  and Windows — the new one is checked before the old one is dropped.
+- **«Check access»** shows which server passwords and keys still let you in.
+- **16 server playbooks** — setup, firewall, SSH hardening, backups,
+  WireGuard: «Preview», then «Apply», or on a schedule.
+- **Colleague access to a server with their own key**, revoked in one click.
+- **Passkeys and 2FA codes** in the same vault.
+- **Never lose access:** a backup key and a 24-word recovery code; sync
+  between computers through your own git, encrypted end to end.
+
 ## Why xFloat
 
 How it differs from a regular password manager:
@@ -30,6 +56,12 @@ How it differs from a regular password manager:
   Every action goes to the journal.
 - **Sync goes through your own git.** There is no server of ours. The
   repository holds only ciphertext, and only your key opens it.
+
+## In motion
+
+| | | |
+|---|---|---|
+| <img src="docs/img/tour/signin.en.gif" alt="Sign in in one click"><br>**Sign in in one click** | <img src="docs/img/tour/ai.en.gif" alt="AI agents with granted access"><br>**AI agents with granted access** | <img src="docs/img/tour/servers.en.gif" alt="Servers, keys and sync"><br>**Servers, keys and sync** |
 
 ## Screenshots
 

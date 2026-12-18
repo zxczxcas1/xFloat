@@ -97,6 +97,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.59" date="2026-12-19">
+      <description>
+        <p>Sync conflicts show where the other version came from and what differs; a mailbox is added in Communication with its password; token expiry with reminders; the browser extension gets an xFloat icon in login fields, "Save to xFloat?" and a password generator; updates come from GitHub.</p>
+      </description>
+    </release>
     <release version="0.4.58" date="2026-12-18">
       <description>
         <p>
