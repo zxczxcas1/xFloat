@@ -1,0 +1,559 @@
+{
+  "extName": {
+    "message": "xFloat",
+    "description": "Extension name"
+  },
+  "extDescription": {
+    "message": "Пароли с YubiKey: доставка в поле и автовыход при извлечении ключа",
+    "description": "Extension description in the store and in about:addons"
+  },
+  "fill": {
+    "message": "Вставить",
+    "description": "Button: fill the login form with this record"
+  },
+  "copy": {
+    "message": "Скопировать",
+    "description": "Button: copy the secret"
+  },
+  "totpCode": {
+    "message": "Код 2FA",
+    "description": "Button: get the 2FA code"
+  },
+  "genPassword": {
+    "message": "Придумать пароль",
+    "description": "Button: generate a new password"
+  },
+  "failed": {
+    "message": "не получилось",
+    "description": "Generic failure when the service gave no reason"
+  },
+  "bridgeNoAnswer": {
+    "message": "мост не отвечает",
+    "description": "Error: native messaging host is silent"
+  },
+  "clickToolbarIcon": {
+    "message": "нажмите значок xFloat на панели браузера",
+    "description": "Hint when the popup cannot be opened programmatically"
+  },
+  "vaultLocked": {
+    "message": "Vault заперт",
+    "description": "State: the Vault is locked"
+  },
+  "unlockVault": {
+    "message": "Открыть Vault",
+    "description": "Button: unlock the Vault"
+  },
+  "noLogin": {
+    "message": "без логина",
+    "description": "Placeholder when a record has no login"
+  },
+  "tierCritShort": {
+    "message": "крит",
+    "description": "Short badge for a critical record"
+  },
+  "stNoHost": {
+    "message": "мост не установлен — agent install-browser",
+    "description": "Status: native messaging host is not installed"
+  },
+  "stDaemonDown": {
+    "message": "демон не запущен",
+    "description": "Status: the xFloat service is down"
+  },
+  "stUnlocked": {
+    "message": "Vault разблокирован · $COUNT$",
+    "description": "Status: Vault unlocked, number of records",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "stNoKey": {
+    "message": "ключ не вставлен",
+    "description": "Status: no hardware key"
+  },
+  "stLocked": {
+    "message": "заблокировано",
+    "description": "Status: Vault locked"
+  },
+  "unlockHint": {
+    "message": "PIN — в системном диалоге, не в браузере",
+    "description": "Hint under the unlock button"
+  },
+  "noKeyHint": {
+    "message": "вставьте ключ — Vault откроется здесь",
+    "description": "Hint when the key is not inserted"
+  },
+  "sitesNoAccess": {
+    "message": "Нет доступа к сайтам — расширение не видит, какая страница открыта, и автозаполнение не работает.",
+    "description": "Warning: host permission is missing"
+  },
+  "sitesGrant": {
+    "message": "Дать доступ к сайтам",
+    "description": "Button: request host permission"
+  },
+  "backTitle": {
+    "message": "Вернуться туда, откуда выкинуло",
+    "description": "Heading: tabs closed by auto sign-out"
+  },
+  "backAll": {
+    "message": "Вернуться на все",
+    "description": "Button: reopen all tabs"
+  },
+  "backClear": {
+    "message": "Закрыть все",
+    "description": "Button: clear the list"
+  },
+  "backGo": {
+    "message": "Вернуться",
+    "description": "Button: reopen this tab"
+  },
+  "backDrop": {
+    "message": "Убрать из списка",
+    "description": "Tooltip: remove one row"
+  },
+  "hereTitle": {
+    "message": "Для этого сайта",
+    "description": "Heading: records for the open site"
+  },
+  "nearTitle": {
+    "message": "Рядом по адресу",
+    "description": "Heading: records on related subdomains"
+  },
+  "allTitle": {
+    "message": "Все записи",
+    "description": "Heading: all records"
+  },
+  "searchPlaceholder": {
+    "message": "Поиск по имени, логину, адресу",
+    "description": "Search field placeholder"
+  },
+  "nothingFound": {
+    "message": "ничего не нашлось",
+    "description": "Search returned nothing"
+  },
+  "allMore": {
+    "message": "показаны $SHOWN$ из $TOTAL$ — уточните поиск",
+    "description": "Too many search results",
+    "placeholders": {
+      "shown": {
+        "content": "$1"
+      },
+      "total": {
+        "content": "$2"
+      }
+    }
+  },
+  "noRecordsFor": {
+    "message": "для $HOST$ записей нет",
+    "description": "No records for this site",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "notASitePage": {
+    "message": "это не страница сайта",
+    "description": "The active tab is not a web page"
+  },
+  "listFailed": {
+    "message": "список записей не пришёл: $REASON$",
+    "description": "The record list failed to load",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "whyLine": {
+    "message": "автозаполнение: $WHY$",
+    "description": "What autofill did on this tab",
+    "placeholders": {
+      "why": {
+        "content": "$1"
+      }
+    }
+  },
+  "tierNormal": {
+    "message": "обычная",
+    "description": "Tooltip: normal record"
+  },
+  "tierCritTouch": {
+    "message": "критичная: PIN и касание ключа на каждую выдачу",
+    "description": "Tooltip: critical record, key with a touch button"
+  },
+  "tierCritChannel": {
+    "message": "критичная: PIN и подтверждение со второго устройства на каждую выдачу",
+    "description": "Tooltip: critical record, confirm on another device"
+  },
+  "tierCritTotp": {
+    "message": "критичная: PIN и код присутствия из аутентификатора на каждую выдачу",
+    "description": "Tooltip: critical record, presence code"
+  },
+  "tierCritNone": {
+    "message": "критичная: PIN на каждую выдачу. Присутствие подтвердить нечем — на этой железке защищена как обычная",
+    "description": "Tooltip: critical record, device has no presence check"
+  },
+  "tierCritPin": {
+    "message": "критичная: PIN на каждую выдачу",
+    "description": "Tooltip: critical record, unknown presence method"
+  },
+  "rowPinNote": {
+    "message": "PIN — в системном диалоге, затем касание ключа",
+    "description": "Note while waiting for PIN of a critical record"
+  },
+  "copiedClears": {
+    "message": "скопировано — буфер очистится через 25 с",
+    "description": "Secret copied by the service"
+  },
+  "totpDone": {
+    "message": "код $CODE$ · в буфере · ещё $LEFT$ с",
+    "description": "2FA code copied",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      },
+      "left": {
+        "content": "$2"
+      }
+    }
+  },
+  "primaryUnset": {
+    "message": "основная для сайта — снять",
+    "description": "Button: unset primary record"
+  },
+  "primarySet": {
+    "message": "сделать основной",
+    "description": "Button: make this record primary for the site"
+  },
+  "optsTitle": {
+    "message": "Настройки",
+    "description": "Settings section"
+  },
+  "optsAllOff": {
+    "message": "всё выключено",
+    "description": "Settings summary: nothing enabled"
+  },
+  "optAutofill": {
+    "message": "Автозаполнение при загрузке",
+    "description": "Checkbox"
+  },
+  "optAutofillHint": {
+    "message": "Логин подставится сам. Пароль — только у обычной записи: критичная просит PIN и касание на каждую выдачу, и спрашивать их без вас на каждой странице нельзя.",
+    "description": "Checkbox hint"
+  },
+  "optAutologin": {
+    "message": "Автовход — отправить форму",
+    "description": "Checkbox"
+  },
+  "optAutologinHint": {
+    "message": "Только когда пароль подставлен сам, и только по https или в своей сети.",
+    "description": "Checkbox hint"
+  },
+  "optAutologout": {
+    "message": "Автовыход при извлечении ключа",
+    "description": "Checkbox"
+  },
+  "optPasskey": {
+    "message": "Заводить пасскеи в Vault",
+    "description": "Checkbox"
+  },
+  "optPasskeyHint": {
+    "message": "Когда сайт предлагает завести пасскей — создавать его в Vault, а не на самом ключе или в системе. Вход существующими пасскеями Vault работает всегда.",
+    "description": "Checkbox hint"
+  },
+  "optInline": {
+    "message": "Значок xFloat в полях входа",
+    "description": "Checkbox"
+  },
+  "optSaveOffer": {
+    "message": "Предлагать сохранить пароль",
+    "description": "Checkbox"
+  },
+  "optSaveOfferHint": {
+    "message": "После входа или регистрации на сайте спросит «Сохранить в xFloat?». Критичные записи не трогает.",
+    "description": "Checkbox hint"
+  },
+  "onAutofill": {
+    "message": "автозаполнение",
+    "description": "Settings summary item"
+  },
+  "onAutologin": {
+    "message": "автовход",
+    "description": "Settings summary item"
+  },
+  "onAutologout": {
+    "message": "автовыход",
+    "description": "Settings summary item"
+  },
+  "onPasskeys": {
+    "message": "пасскеи",
+    "description": "Settings summary item"
+  },
+  "onInline": {
+    "message": "значок в полях",
+    "description": "Settings summary item"
+  },
+  "onSaveOffer": {
+    "message": "сохранение",
+    "description": "Settings summary item"
+  },
+  "lock": {
+    "message": "Закрыть",
+    "description": "Button: lock the Vault"
+  },
+  "genNoField": {
+    "message": "на странице нет поля нового пароля",
+    "description": "Generated password shown in the popup"
+  },
+  "genCopied": {
+    "message": "скопировано · буфер не очистится сам",
+    "description": "Generated password copied by the browser"
+  },
+  "genCopyFailed": {
+    "message": "не скопировалось — выделено, нажмите ⌘C или Ctrl+C",
+    "description": "Clipboard write failed"
+  },
+  "markLocked": {
+    "message": "xFloat: Vault заперт",
+    "description": "Field icon tooltip"
+  },
+  "markNone": {
+    "message": "xFloat: нет записей для этого сайта",
+    "description": "Field icon tooltip"
+  },
+  "markPick": {
+    "message": "xFloat: выбрать запись",
+    "description": "Field icon tooltip"
+  },
+  "genSpec": {
+    "message": "20 знаков: буквы, цифры, символы",
+    "description": "Generator menu item hint"
+  },
+  "unlockInWindow": {
+    "message": "PIN — в окне xFloat, не на странице",
+    "description": "Menu hint under unlock"
+  },
+  "noService": {
+    "message": "нет связи со службой xFloat",
+    "description": "Menu: service unreachable"
+  },
+  "listNotArrived": {
+    "message": "список записей не пришёл",
+    "description": "Menu: list failed"
+  },
+  "noRecordsSite": {
+    "message": "Нет записей для этого сайта",
+    "description": "Menu: nothing for this site"
+  },
+  "showAll": {
+    "message": "Открыть все",
+    "description": "Menu link: open the popup with all records"
+  },
+  "critTitleShort": {
+    "message": "критичная: PIN и подтверждение на каждую выдачу",
+    "description": "Tooltip of the crit badge in the menu"
+  },
+  "moreInPopup": {
+    "message": "ещё $N$ — в попапе xFloat",
+    "description": "Menu: more rows not shown",
+    "placeholders": {
+      "n": {
+        "content": "$1"
+      }
+    }
+  },
+  "saveQ": {
+    "message": "Сохранить в xFloat?",
+    "description": "Save bar title"
+  },
+  "updateQ": {
+    "message": "Обновить пароль в xFloat?",
+    "description": "Save bar title for an update"
+  },
+  "savedNew": {
+    "message": "Сохранено в xFloat · папка «Входящие»",
+    "description": "Save bar result"
+  },
+  "savedUpdate": {
+    "message": "Пароль обновлён в xFloat",
+    "description": "Save bar result"
+  },
+  "notSaved": {
+    "message": "не сохранилось",
+    "description": "Save bar failure"
+  },
+  "btnUpdate": {
+    "message": "Обновить пароль",
+    "description": "Save bar button"
+  },
+  "btnSave": {
+    "message": "Сохранить",
+    "description": "Save bar button"
+  },
+  "btnNotNow": {
+    "message": "Не сейчас",
+    "description": "Save bar button"
+  },
+  "bgBridgeGone": {
+    "message": "мост отключился",
+    "description": "Error"
+  },
+  "bgBridgeRestart": {
+    "message": "мост перезапускается",
+    "description": "Error"
+  },
+  "bgBridgeNoAnswerWhy": {
+    "message": "мост не отвечает: $REASON$",
+    "description": "Error",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "bgTabFailed": {
+    "message": "вкладку не открыть: $REASON$",
+    "description": "Error",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "bgBridgeDenied": {
+    "message": "служба xFloat не признала мост браузера — перезапустите браузер (xFloat обновился, а браузер держит старый мост)",
+    "description": "Error: service rejects a stale bridge process"
+  },
+  "bgNoSite": {
+    "message": "нет сайта",
+    "description": "Error"
+  },
+  "bgNotSite": {
+    "message": "не страница сайта",
+    "description": "Error"
+  },
+  "bgPageBlocked": {
+    "message": "страница не пускает расширение",
+    "description": "Error / autofill note"
+  },
+  "bgNoFieldsCopy": {
+    "message": "на странице нет полей входа — возьмите «Скопировать»",
+    "description": "Error"
+  },
+  "bgFieldsGone": {
+    "message": "поля пропали со страницы",
+    "description": "Error"
+  },
+  "bgSaveStale": {
+    "message": "предложение устарело — отправьте форму ещё раз",
+    "description": "Error"
+  },
+  "bgSaveNameTaken": {
+    "message": "имя для новой записи занято — сохраните в окне xFloat",
+    "description": "Error"
+  },
+  "bgSaveUnsupported": {
+    "message": "служба xFloat пока не умеет сохранять из браузера — обновите xFloat",
+    "description": "Error"
+  },
+  "bgSaveFailed": {
+    "message": "служба не сохранила",
+    "description": "Error"
+  },
+  "bgWaSignFailed": {
+    "message": "подпись не удалась",
+    "description": "WebAuthn error"
+  },
+  "bgWaCreateFailed": {
+    "message": "не завёлся",
+    "description": "WebAuthn error"
+  },
+  "bgWaUnknown": {
+    "message": "неизвестный WebAuthn-вызов",
+    "description": "WebAuthn error"
+  },
+  "bgUnknownCmd": {
+    "message": "неизвестная команда",
+    "description": "Error"
+  },
+  "whyLocked": {
+    "message": "Vault заперт",
+    "description": "Autofill note"
+  },
+  "whyManyRecords": {
+    "message": "записей несколько ($N$) — нажмите «сделать основной» у нужной",
+    "description": "Autofill note",
+    "placeholders": {
+      "n": {
+        "content": "$1"
+      }
+    }
+  },
+  "whyNoWeb": {
+    "message": "у карточки нет веб-доступа — возьмите «Скопировать»",
+    "description": "Autofill note"
+  },
+  "whyManyLogins": {
+    "message": "логинов несколько ($N$) — нажмите «сделать основной» у нужного, дальше буду подставлять его",
+    "description": "Autofill note",
+    "placeholders": {
+      "n": {
+        "content": "$1"
+      }
+    }
+  },
+  "whyPassBusy": {
+    "message": "пароль на странице уже стоит",
+    "description": "Autofill note"
+  },
+  "whyCritReturn": {
+    "message": "критичная: вошли по возврату (PIN и касание)",
+    "description": "Autofill note"
+  },
+  "whyCritLogin": {
+    "message": "подставлен логин; пароль критичной — по кнопке «Вставить»",
+    "description": "Autofill note"
+  },
+  "whyNoSecret": {
+    "message": "служба не отдала секрет",
+    "description": "Autofill note"
+  },
+  "whySignedIn": {
+    "message": "вошли",
+    "description": "Autofill note"
+  },
+  "whyFilledBoth": {
+    "message": "подставлены логин и пароль",
+    "description": "Autofill note"
+  },
+  "whyOtp": {
+    "message": "здесь просят код 2FA — расширение его пока не умеет",
+    "description": "Autofill note"
+  },
+  "whyUserBusy": {
+    "message": "логин на странице уже стоит",
+    "description": "Autofill note"
+  },
+  "whyNoLogin": {
+    "message": "у записи нет логина",
+    "description": "Autofill note"
+  },
+  "whyLoginSent": {
+    "message": "логин отправлен — ждём пароль",
+    "description": "Autofill note"
+  },
+  "whyLoginFilled": {
+    "message": "подставлен логин",
+    "description": "Autofill note"
+  },
+  "whyWaiting": {
+    "message": "ждём, пока страница дорисует поля входа",
+    "description": "Autofill note"
+  },
+  "whyNoFields": {
+    "message": "на странице нет полей входа",
+    "description": "Autofill note"
+  }
+}

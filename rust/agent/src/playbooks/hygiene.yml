@@ -1,0 +1,105 @@
+# Гигиена сервера: swap, часовой пояс и синхронизация времени,
+# потолок журналов. Скучные вещи, из-за отсутствия которых серверы
+# падают интереснее всего.
+#
+# Переменные (мастер): swap_gb (0 — не делать), timezone.
+---
+- hosts: all
+  become: true
+  vars:
+    swap_gb: "2"
+    timezone: ""  # пусто — не менять
+
+  tasks:
+    # ── swap ──
+    - name: Есть ли уже swap
+      shell: swapon --show --noheadings | wc -l
+      register: swap_now
+      changed_when: false
+
+    - name: Создать swap-файл
+      when: swap_now.stdout | int == 0 and swap_gb | int > 0
+      shell: |
+        fallocate -l {{ swap_gb }}G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count={{ swap_gb | int * 1024 }}
+        chmod 600 /swapfile
+        mkswap /swapfile
+        swapon /swapfile
+      args:
+        creates: /swapfile
+
+    # Строка в fstab — ТОЛЬКО если файл существует. Раньше условие было
+    # «swap_gb > 0»: на сервере с готовым swap (zram, раздел) файл не
+    # создавался, а строка добавлялась — и swapon -a на загрузке падал.
+    - name: Проверить, что /swapfile существует
+      stat:
+        path: /swapfile
+      register: swapfile
+
+    - name: swap в fstab
+      when: swap_gb | int > 0 and swapfile.stat.exists
+      lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+
+    # ── время ──
+    # Пустой timezone — НЕ трогать: «гигиена» не вправе молча
+    # переставлять часы сервера на пояс из чужого дефолта.
+    - name: Часовой пояс
+      when: timezone | length > 0
+      community.general.timezone:
+        name: "{{ timezone }}"
+
+    - name: Включить синхронизацию времени
+      shell: |
+        [ "$(timedatectl show -p NTP --value)" = "yes" ] && exit 90
+        timedatectl set-ntp true
+      register: ntp
+      changed_when: ntp.rc == 0
+      failed_when: ntp.rc not in [0, 90]
+
+    # ── журналы не съедают диск ──
+    - name: Каталог journald.conf.d
+      file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Потолок journald
+      copy:
+        dest: /etc/systemd/journald.conf.d/00-xfloat-limit.conf
+        mode: "0644"
+        content: |
+          [Journal]
+          SystemMaxUse=200M
+      notify: Перезапустить journald
+
+    # ── ПРОВЕРКИ ──
+    - name: Дать хендлерам отработать
+      meta: flush_handlers
+
+    - name: ПРОВЕРКА · swap активен
+      when: swap_gb | int > 0
+      shell: swapon --show --noheadings | grep -q .
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · пояс применился
+      shell: timedatectl show -p Timezone --value | grep -qx "{{ timezone }}"
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · NTP включён
+      shell: timedatectl show -p NTP --value | grep -qx yes
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · потолок журналов на месте
+      shell: grep -q "SystemMaxUse=200M" /etc/systemd/journald.conf.d/00-xfloat-limit.conf
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+  handlers:
+    - name: Перезапустить journald
+      service:
+        name: systemd-journald
+        state: restarted

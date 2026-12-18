@@ -1,0 +1,35 @@
+# Подтверждение статической сети: гонится на НОВЫЙ адрес после
+# static-net. Сам факт, что ansible сюда вошёл, — доказательство, что
+# сеть живая; снимаем автооткат и проверяем адрес/шлюз/DNS.
+---
+- hosts: all
+  become: true
+  tasks:
+    - name: Снять автооткат (сеть подтверждена входом)
+      shell: |
+        [ -f /run/xfloat-net-rollback ] && atrm "$(cat /run/xfloat-net-rollback)" || true
+        rm -f /run/xfloat-net-rollback /root/netplan-rollback.sh
+      changed_when: true
+
+    - name: ПРОВЕРКА · статический конфиг на месте
+      stat:
+        path: /etc/netplan/99-xfloat-static.yaml
+      register: cfg
+      failed_when: not cfg.stat.exists
+
+    - name: ПРОВЕРКА · маршрут по умолчанию есть
+      shell: ip route show default | grep -q via
+      changed_when: false
+
+    - name: ПРОВЕРКА · DNS отвечает
+      shell: resolvectl query one.one.one.one >/dev/null 2>&1 || getent hosts one.one.one.one >/dev/null
+      changed_when: false
+
+    - name: Текущий адрес и маршрут
+      shell: hostname -I | awk "{print \$1}"; ip route show default | head -1
+      register: netinfo
+      changed_when: false
+
+    - name: Текущий адрес и маршрут — словами
+      debug:
+        msg: "{{ netinfo.stdout_lines | default(['(предпросмотр)']) }}"

@@ -1,0 +1,119 @@
+# Тонкая настройка sshd БЕЗ отключения пароля (пароль закрывает
+# отдельная операция «Укрепление SSH» — там зашит безопасный порядок).
+# Здесь — гигиена: сменить порт, баннер, отключить root по паролю,
+# лимиты. Каждый шаг — с автооткатом и проверкой конфига.
+#
+# ВАЖНО: смена порта может отрезать — поэтому:
+#   1. sshd -t проверяет конфиг ДО перезапуска;
+#   2. автооткат `at` на 5 минут вернёт старый конфиг;
+#   3. фаервол открывает новый порт ДО перезапуска sshd.
+#
+# Переменные (мастер): ssh_port_new (пусто — не менять), permit_root
+#   (prohibit-password|no|yes), banner_text.
+---
+- hosts: all
+  become: true
+  vars:
+    ssh_port_new: ""
+    permit_root: "prohibit-password"
+    banner_text: ""
+
+  tasks:
+    - name: Пакет at (автооткат)
+      apt: { name: at, state: present }
+    - name: Служба atd запущена (автооткат)
+      service: { name: atd, state: started, enabled: true }
+
+    - name: Бэкап sshd_config
+      copy:
+        src: /etc/ssh/sshd_config
+        dest: /etc/ssh/sshd_config.bak-xfloat
+        remote_src: true
+        force: false
+
+    - name: Открыть новый порт в ufw ДО смены (если фаервол есть)
+      when: ssh_port_new | length > 0
+      shell: |
+        command -v ufw >/dev/null || exit 90
+        ufw status | grep -q "{{ ssh_port_new }}/tcp" && exit 90
+        ufw allow {{ ssh_port_new }}/tcp
+      register: nufw
+      changed_when: nufw.rc == 0
+      failed_when: nufw.rc not in [0, 90]
+
+    # Запись конфига и его проверка — одним block: если sshd -t не прошёл,
+    # rescue СРАЗУ убирает битый drop-in. Иначе он остался бы на диске
+    # (откат ставится ниже, но до него play уже упал бы) и свалил бы sshd
+    # при следующем ручном reload/перезагрузке — тихое лишение доступа.
+    - name: Записать и проверить конфиг
+      block:
+        - name: наш файл настроек sshd (00-xfloat.conf)
+          copy:
+            dest: /etc/ssh/sshd_config.d/00-xfloat.conf
+            mode: "0644"
+            content: |
+              {% if ssh_port_new | length > 0 %}Port {{ ssh_port_new }}
+              {% endif %}PermitRootLogin {{ permit_root }}
+              {% if banner_text | length > 0 %}Banner /etc/ssh/xfloat-banner
+              {% endif %}LoginGraceTime 30
+              MaxAuthTries 4
+          register: sshdrop
+
+        - name: Баннер
+          when: banner_text | length > 0
+          copy:
+            dest: /etc/ssh/xfloat-banner
+            mode: "0644"
+            content: "{{ banner_text }}\n"
+
+        - name: Проверка конфига (sshd -t) — битый не поедет
+          command: sshd -t
+          changed_when: false
+      rescue:
+        - name: Битый конфиг — убрать drop-in, sshd остаётся рабочим
+          file:
+            path: /etc/ssh/sshd_config.d/00-xfloat.conf
+            state: absent
+        - name: Честный отказ
+          fail:
+            msg: "sshd -t не принял конфиг — drop-in удалён, sshd не тронут. Проверьте параметры (порт/баннер)."
+
+    - name: Автооткат конфига через 10 минут (снимется после подтверждения)
+      when: sshdrop is changed
+      shell: |
+        echo 'rm -f /etc/ssh/sshd_config.d/00-xfloat.conf; systemctl reload ssh 2>/dev/null || systemctl reload sshd' \
+          | at now + 10 minutes 2>&1 | awk '/^job/{print $2}' > /run/xfloat-sshd-rollback
+      changed_when: true
+
+    - name: Отключить socket-активацию sshd — порт задаёт конфиг
+      when: ssh_port_new | length > 0 and sshdrop is changed
+      shell: |
+        systemctl is-enabled ssh.socket >/dev/null 2>&1 || exit 90
+        systemctl disable --now ssh.socket
+        systemctl enable ssh 2>/dev/null || systemctl enable sshd
+      register: sock
+      changed_when: sock.rc == 0
+      failed_when: sock.rc not in [0, 90]
+
+    - name: Применить конфиг sshd (текущая сессия не рвётся)
+      when: sshdrop is changed
+      service:
+        name: ssh
+        state: "{{ 'restarted' if ssh_port_new | length > 0 else 'reloaded' }}"
+
+    - name: ПРОВЕРКА · sshd слушает нужный порт (изнутри)
+      shell: ss -tln | grep -qE ":{{ ssh_port_new if ssh_port_new | length > 0 else (ansible_port | default(22)) }} "
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Порт прежний, соединение живо — снять автооткат
+      when: sshdrop is changed and not ansible_check_mode and ssh_port_new | length == 0
+      shell: |
+        [ -f /run/xfloat-sshd-rollback ] && atrm "$(cat /run/xfloat-sshd-rollback)" || true
+        rm -f /run/xfloat-sshd-rollback
+      changed_when: true
+
+    - name: Что дальше — словами
+      debug:
+        msg: >-
+          {{ 'НОВЫЙ ПОРТ ' ~ ssh_port_new ~ ': в течение 10 минут смените порт цели на новый и запустите «Смена порта SSH — подтвердить». Не успеете — конфиг вернётся сам. Старый порт в фаерволе закройте после подтверждения.' if ssh_port_new | length > 0 else 'sshd обновлён, порт прежний — автооткат снят.' }}

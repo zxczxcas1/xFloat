@@ -1,0 +1,99 @@
+# Changelog
+
+**English** · [Русский](#по-русски)
+
+Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Only the latest releases are listed here.
+
+## [0.4.58] — 2026-12-18
+
+### Added
+- **Sync runs by itself.** An edit goes to your git in a couple of seconds
+  without a touch; fresh changes are pulled when the vault opens, after
+  sleep and every 5 minutes; unsent changes are pushed before locking.
+  Status is shown in the tray menu.
+- **Tray menu and a lock icon** showing the state: open, locked, no key,
+  service not running.
+- **Settings in pages** and a "What to show" section to hide unused menu
+  items.
+- **Scheduled playbooks** after a successful manual run; the result
+  arrives as a notification.
+- **"Check access"** for servers: by key without a touch, by password in
+  one attempt.
+- **Plain ssh for AI agents (macOS and Linux).** `xfloat_connect` opens a
+  connection to a record's server and returns an `xf-…` host name; the
+  agent then uses ordinary `ssh`, `scp`, `rsync`, `git`. Revoking access
+  closes it; every command goes to the journal.
+- **Changed server key — a red window** with the old and new fingerprint;
+  the main button is "Do not trust".
+- **Google in "Communication"** (Gmail, Drive, Docs, Sheets, Calendar)
+  over OAuth with PKCE, mail cleanup rules, sharing over two channels,
+  the People tab, Exchange mail over EWS.
+- **Windows (first version):** the service, autostart, an installer into
+  the user profile.
+
+### Security
+- **Updates install only when signed by the owner's key** (SSHSIG over
+  a release manifest with versions and sha256 of every file; no
+  downgrades).
+- **The service identifies its clients itself:** the window by its code
+  signature, the browser bridge by its parent browser, AI agents only
+  through granted access. Model commands run in a sandbox without access
+  to the service.
+- **Linux:** only the installed window `/opt/xfloat/xfloat` acts as the
+  owner.
+- **AI access** is bound to the process it was granted to; expiry and
+  revocation are enforced on a timer and close open connections.
+- **Windows:** service memory is closed to other programs of the same
+  user.
+- Weakening protection in settings requires the PIN and a touch.
+
+### Changed
+- Readiness screen as a short list by importance with a "Not used"
+  option.
+- Plain words instead of jargon across the interface.
+
+### Fixed
+- Windows: handle leak in the service; the window talks to the service
+  again; updates install over the old version.
+- macOS: update checks were silently failing.
+- Linux: the tray icon on GNOME, COSMIC and Unity.
+
+## По-русски
+
+### [0.4.58] — 2026-12-18
+
+**Добавлено**
+- **Синхронизация сама:** правка уходит в git через пару секунд без
+  касания, свежее забирается при открытии, после сна и раз в 5 минут;
+  статус — в меню трея.
+- **Меню трея и значок-замок** с состоянием.
+- **Настройки страницами** и раздел «Что показывать».
+- **Плейбуки по расписанию** после удачного ручного применения.
+- **«Проверить доступ»** к серверам.
+- **Обычный ssh для ИИ-агента (Mac и Linux)** через `xfloat_connect`;
+  отзыв доступа закрывает соединение, каждая команда — в журнале.
+- **Смена ключа сервера — красное окно** с прежним и новым отпечатком.
+- **Google в «Связи»**, правила уборки почты, «Поделиться» двумя
+  каналами, вкладка «Люди», почта Exchange по EWS.
+- **Windows (первый заход):** служба, автозапуск, установщик в профиль.
+
+**Безопасность**
+- Обновление ставится только подписанное ключом владельца.
+- Служба сама узнаёт клиентов: окно — по подписи кода, мост браузера —
+  по браузеру-родителю, агентов ИИ — только через выданный доступ.
+- Linux: правами окна обладает только установленное окно.
+- Доступ ИИ привязан к процессу, которому выдан; срок и отзыв
+  доводятся до конца.
+- Windows: память службы закрыта от программ того же пользователя.
+- Ослабление защиты в настройках — с PIN и касанием.
+
+**Изменено**
+- Экран готовности — короткий список по важности.
+- Слова без жаргона по всему интерфейсу.
+
+**Исправлено**
+- Windows: утечка дескрипторов службы, связь окна со службой,
+  обновление поверх.
+- macOS: проверка обновлений молча не удавалась.
+- Linux: значок в трее на GNOME, COSMIC и Unity.

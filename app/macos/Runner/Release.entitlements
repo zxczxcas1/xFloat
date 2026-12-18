@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Песочница выключена сознательно: приложение говорит с демоном
+	     по unix-сокету в ~/Library/Application Support, песочница такой
+	     путь запрещает. Распространение — Developer ID, не App Store;
+	     так живут KeePassXC и весь класс подобных инструментов. -->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+	<!-- Своя подпись (самоподписанный сертификат, без Team ID): проверка
+	     библиотек hardened runtime требует ту же команду разработчика, и
+	     без этого dyld не грузит FlutterMacOS.framework. Подмену через
+	     DYLD_INSERT_LIBRARIES runtime по-прежнему режет; подмену файлов в
+	     бандле ловит проверка подписи клиента в службе. -->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>

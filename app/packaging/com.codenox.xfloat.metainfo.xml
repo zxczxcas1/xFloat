@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Описание для магазинов приложений (GNOME Software, KDE Discover).
+  Без этого файла окно установки показывает чужой значок, имя пакета
+  строчными и «Для этого релиза нет подробностей».
+
+  Язык по умолчанию — английский, это соглашение AppStream: система
+  берёт перевод по локали и откатывается к умолчанию. Русская локаль
+  увидит xml:lang="ru".
+
+  ВАЖНО: верхняя запись в <releases> обязана совпадать с версией
+  пакета — scripts/pack-linux-full.sh проверяет это и падает, если
+  разошлось. Иначе магазин будет показывать подробности от прошлой
+  версии, и заметить это некому.
+-->
+<component type="desktop-application">
+  <id>com.codenox.xfloat</id>
+  <launchable type="desktop-id">com.codenox.xfloat.desktop</launchable>
+  <icon type="stock">com.codenox.xfloat</icon>
+
+  <name>xFloat</name>
+  <name xml:lang="ru">xFloat</name>
+
+  <summary>Hardware secrets manager on a YubiKey</summary>
+  <summary xml:lang="ru">Аппаратный менеджер секретов на YubiKey</summary>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+
+  <developer id="com.codenox">
+    <name>code-nox</name>
+  </developer>
+
+  <description>
+    <p>
+      xFloat keeps passwords, keys and tokens inside the smart card of a
+      YubiKey. Secrets never live on the disk in the clear: the vault is
+      opened by the key in the port and locks itself when the key is
+      pulled out.
+    </p>
+    <p>The package installs everything at once:</p>
+    <p xml:lang="ru">Пакет ставит всё сразу:</p>
+    <ul>
+      <li>the window that keeps and hands out the secrets;</li>
+      <li xml:lang="ru">окно, которое хранит и выдаёт секреты;</li>
+      <li>the background service, started on the first launch;</li>
+      <li xml:lang="ru">службу, она поднимается при первом запуске;</li>
+      <li>the browser extension, ready to be added by hand;</li>
+      <li xml:lang="ru">расширение браузера — останется добавить одним нажатием;</li>
+      <li>autostart, so the service comes back after a reboot.</li>
+      <li xml:lang="ru">автозапуск, чтобы служба возвращалась после перезагрузки.</li>
+    </ul>
+    <p>
+      Also inside: an SSH agent backed by the card, a second channel over
+      Telegram for approving a hand-out from the phone, playbooks that
+      keep servers in the shape you described, and a recovery phrase of
+      24 words for the day the key is lost.
+    </p>
+
+    <p xml:lang="ru">
+      xFloat держит пароли, ключи и токены внутри смарт-карты YubiKey.
+      На диске секретов в открытом виде нет: хранилище открывает ключ в
+      порту и запирает, когда ключ вынули.
+    </p>
+    <p xml:lang="ru">
+      Внутри ещё: агент SSH на карте, второй канал в Telegram — подтвердить
+      выдачу с телефона, рецепты, которые держат серверы в описанном вами
+      виде, и резервная фраза из 24 слов на случай потери ключа.
+    </p>
+  </description>
+
+  <categories>
+    <category>Utility</category>
+    <category>Security</category>
+  </categories>
+
+  <keywords>
+    <keyword>password</keyword>
+    <keyword>yubikey</keyword>
+    <keyword>smartcard</keyword>
+    <keyword>ssh</keyword>
+    <keyword translate="no">xFloat</keyword>
+    <keyword xml:lang="ru">пароли</keyword>
+    <keyword xml:lang="ru">ключи</keyword>
+    <keyword xml:lang="ru">секреты</keyword>
+    <keyword xml:lang="ru">смарт-карта</keyword>
+  </keywords>
+
+  <url type="homepage">https://xfloat.code-nox.com</url>
+  <url type="bugtracker">https://github.com/zxczxcas1/xFloat/issues</url>
+
+  <provides>
+    <binary>xfloat</binary>
+    <binary>xfloat-agent</binary>
+  </provides>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.4.58" date="2026-12-18">
+      <description>
+        <p>
+          Readiness as a short list by importance with a Hide button; Settings
+          in pages and a "What to show" section; a lock icon in the tray with
+          sync status; sync now runs by itself. AI agents can use plain ssh
+          over a connection xFloat opens; a changed server key asks first.
+          "Check access" for servers; playbooks can run on schedule. Linux:
+          only the installed window acts as the owner. Windows: handle leak
+          fixed, the window talks to the service again, updates install over.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>

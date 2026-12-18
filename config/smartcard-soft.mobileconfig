@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadDisplayName</key>
+			<string>Smart Card</string>
+			<key>PayloadIdentifier</key>
+			<string>com.code-nox.xfloat.smartcard.soft.payload</string>
+			<key>PayloadType</key>
+			<string>com.apple.security.smartcard</string>
+			<key>PayloadUUID</key>
+			<string>603114DF-75E6-4A4A-B36C-5D25F9808CD0</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>UserPairing</key>
+			<true/>
+			<key>allowSmartCard</key>
+			<true/>
+			<key>checkCertificateTrust</key>
+			<integer>0</integer>
+			<key>enforceSmartCard</key>
+			<false/>
+			<key>oneCardPerUser</key>
+			<false/>
+			<key>tokenRemovalAction</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>xFloat — политика смарт-карты (YubiKey PIV)</string>
+	<key>PayloadDisplayName</key>
+	<string>xFloat · карта + пароль (мягкий)</string>
+	<key>PayloadIdentifier</key>
+	<string>com.code-nox.xfloat.smartcard.soft</string>
+	<key>PayloadOrganization</key>
+	<string>xFloat</string>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>A3606E40-7C06-4C27-86E2-867ACA91DDE9</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

@@ -1,0 +1,133 @@
+# Claude Code на сервере: установка CLI, режим bypass permissions,
+# Remote Control при старте. Всё ставится от имени пользователя SSH —
+# root здесь не нужен.
+#
+# Переменные (из Vault или правкой меты):
+#   claude_oauth_token — опционально: long-lived токен с машины с
+#     браузером (`claude setup-token`, живёт год). Ляжет в ~/.claude/env
+#     (0600). Без него CLI попросит /login при первом запуске.
+#
+# ЧЕСТНО ПРО REMOTE CONTROL: включаем remoteControlAtStartup, но первое
+# подключение требует интерактивного `/login` с аккаунтом claude.ai —
+# это требование платформы, заранее его не обойти; OAuth-токен покрывает
+# только обычную работу CLI, не Remote Control.
+---
+- hosts: all
+  become: false
+  vars:
+    claude_oauth_token: ""
+    # Работа без подтверждений — САМОЕ рискованное изменение набора:
+    # круглосуточный агент, исполняющий команды без вопросов. Только по
+    # осознанному «да»; по умолчанию Claude спрашивает разрешения.
+    claude_bypass: "нет"
+
+  tasks:
+    - name: Установить Claude Code (официальный установщик)
+      shell: |
+        set -o pipefail
+        curl -fsSL https://claude.ai/install.sh | bash
+      args:
+        creates: "{{ ansible_facts['env']['HOME'] }}/.local/bin/claude"
+
+    - name: Каталог настроек
+      file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.claude"
+        state: directory
+        mode: "0700"
+
+    # Свой settings.json на сервере мог существовать — бэкапим, как
+    # docker-hardening бэкапит daemon.json, а не пишем поверх молча.
+    - name: Бэкап прежнего settings.json (однократно)
+      shell: |
+        [ -f "{{ ansible_facts['env']['HOME'] }}/.claude/settings.json" ] || exit 90
+        cp -n "{{ ansible_facts['env']['HOME'] }}/.claude/settings.json" \
+              "{{ ansible_facts['env']['HOME'] }}/.claude/settings.json.bak-xfloat"
+      register: sbak
+      changed_when: sbak.rc == 0
+      failed_when: sbak.rc not in [0, 90]
+
+    - name: Настройки Claude — Remote Control при старте{{ ' и работа без подтверждений' if claude_bypass == 'да' else '' }}
+      copy:
+        dest: "{{ ansible_facts['env']['HOME'] }}/.claude/settings.json"
+        mode: "0600"
+        content: |
+          {
+            {{ '"permissions": { "defaultMode": "bypassPermissions" },' if claude_bypass == 'да' else '' }}
+            "remoteControlAtStartup": true
+          }
+
+    - name: PATH до ~/.local/bin в .bashrc
+      lineinfile:
+        path: "{{ ansible_facts['env']['HOME'] }}/.bashrc"
+        line: 'export PATH="$HOME/.local/bin:$PATH"'
+        create: true
+        mode: "0644"
+
+    - name: OAuth-токен — отдельным файлом 0600 (не в .bashrc открытым)
+      when: claude_oauth_token | length > 0
+      no_log: true
+      copy:
+        dest: "{{ ansible_facts['env']['HOME'] }}/.claude/env"
+        mode: "0600"
+        content: |
+          export CLAUDE_CODE_OAUTH_TOKEN="{{ claude_oauth_token }}"
+
+    - name: Подхватывать токен в оболочке
+      when: claude_oauth_token | length > 0
+      lineinfile:
+        path: "{{ ansible_facts['env']['HOME'] }}/.bashrc"
+        line: '[ -f "$HOME/.claude/env" ] && . "$HOME/.claude/env"'
+
+    # ── Remote Control как постоянная сессия ──
+    # Управление идёт из claude.ai/code или мобильного приложения Claude
+    # (тот же аккаунт). Чтобы сессия на сервере жила без открытого SSH,
+    # её держит systemd user-сервис; linger позволяет user-сервисам
+    # работать без активного входа. До первого /login сервис честно
+    # падает (нет авторизации) и успокаивается лимитом рестартов.
+    - name: Разрешить фоновые службы пользователя без входа (linger)
+      become: true
+      command: loginctl enable-linger {{ ansible_facts['user_id'] }}
+      changed_when: false
+
+    - name: Каталог пользовательских служб systemd
+      file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Сервис Remote Control
+      copy:
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/claude-remote.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Claude Code Remote Control
+          StartLimitIntervalSec=300
+          StartLimitBurst=3
+
+          [Service]
+          ExecStart=%h/.local/bin/claude remote-control
+          Restart=on-failure
+          RestartSec=15
+          Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+          [Install]
+          WantedBy=default.target
+      register: rc_unit
+
+    - name: Включить сервис (поднимется после первого /login)
+      shell: |
+        export XDG_RUNTIME_DIR=/run/user/$(id -u)
+        systemctl --user daemon-reload
+        systemctl --user enable claude-remote.service
+        systemctl --user restart claude-remote.service || true
+      changed_when: rc_unit is changed
+
+    - name: Проверка — установленная версия
+      shell: "{{ ansible_facts['env']['HOME'] }}/.local/bin/claude --version"
+      register: claude_version
+      changed_when: false
+
+    - name: Установленная версия Claude
+      debug:
+        msg: "{{ claude_version.stdout | default('(предпросмотр)') }}"

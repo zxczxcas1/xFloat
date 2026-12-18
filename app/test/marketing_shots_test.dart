@@ -1,0 +1,646 @@
+// Снимки интерфейса для README, сайта и справки — на ВЫДУМАННЫХ данных.
+//
+// Окно рисуется целиком, как в main.dart (App: плашка, рельс, шапка,
+// панель), но служба поддельная от начала до конца:
+//   * DaemonClient.fake отвечает на каждый запрос из демо-набора ниже —
+//     ни один запрос не открывает сокет, даже `DaemonClient()`, созданный
+//     прямо в экране, а не в модели;
+//   * AgentBin.fake не даёт запустить бинарь агента (готовность и прочее);
+//   * настройки — подкласс с пустым save(): настоящий app-settings.json
+//     не читается и не пишется.
+// Первая проверка файла убеждается, что живая служба недостижима вовсе.
+//
+// В кадре нет ничего настоящего: имена — Анна Смирнова и Иван Петров
+// (Anna Smith, John Doe), адреса — example.com/.org/.example и
+// документационные сети 192.0.2.x, 198.51.100.x, 203.0.113.x, 10.0.0.x,
+// серийники ключей — 12345678 и 87654321.
+//
+// Запуск: `XFLOAT_SHOTS=1 flutter test test/marketing_shots_test.dart`
+// кладёт PNG в build/marketing/ (окно предельной ширины kMaxWidth×800 и 420×760, pixelRatio 2 — ровно как настоящее окно, без пустой полосы справа).
+// Без флага файл только проверяет, что экраны рисуются без переполнений.
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:xfloat/window_modes.dart' show kMaxWidth;
+import 'package:xfloat/app_model.dart';
+import 'package:xfloat/daemon/agent_bin.dart';
+import 'package:xfloat/daemon/client.dart';
+import 'package:xfloat/i18n.dart';
+import 'package:xfloat/main.dart';
+import 'package:xfloat/models.dart';
+import 'package:xfloat/screens/set_pane.dart' show setPanePage;
+import 'package:xfloat/widgets/kit.dart' show openCard, recCardKey;
+import 'package:xfloat/tabs.dart';
+import 'package:xfloat/theme.dart';
+
+const _out = 'build/marketing';
+
+int _now() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
+int _ago({int days = 0, int hours = 0, int mins = 0}) =>
+    _now() - days * 86400 - hours * 3600 - mins * 60;
+
+/// Строка на двух языках: демо-набор целиком следует за `uiLang`.
+String _l(String ru, String en) => uiLang == 'en' ? en : ru;
+
+// ── демо-набор ────────────────────────────────────────────────────────
+
+String get _owner => _l('Анна Смирнова', 'Anna Smith');
+String get _ownerLogin => _l('anna.smirnova', 'anna.smith');
+const _ownerMail = 'anna@example.com';
+String get _colleague => _l('Иван Петров', 'John Doe');
+
+const _agent = 'Claude Code';
+const _serial = '12345678';
+const _backup = '87654321';
+
+String get _fHomeSrv => _l('Дом/Сервера', 'Home/Servers');
+String get _fHomeNet => _l('Дом/Сеть', 'Home/Network');
+String get _fWorkCode => _l('Работа/Код', 'Work/Code');
+String get _fWorkOffice => _l('Работа/Офис', 'Work/Office');
+String get _fWorkSrv => _l('Работа/Сервера', 'Work/Servers');
+String get _fPersonal => _l('Личное', 'Personal');
+String get _fMoney => _l('Личное/Финансы', 'Personal/Finance');
+String get _fDocs => _l('Личное/Документы', 'Personal/Documents');
+
+String get _recGithub => 'GitHub';
+String get _recProxmox => _l('Proxmox — дом', 'Proxmox — home');
+
+Map<String, dynamic> _rec(String name, String cat, String tier, String user, String tag,
+        List<String> auth,
+        {String addr = '',
+        String desc = '',
+        int changed = 0,
+        int used = 0,
+        bool totp = false,
+        bool passkey = false,
+        int verified = 0,
+        String note = ''}) =>
+    {
+      'name': name, 'category': cat, 'tier': tier, 'username': user, 'tag': tag,
+      'auth': auth, 'addr': addr, 'desc': desc, 'changed': changed, 'used': used,
+      'totp': totp, 'passkey': passkey, 'verified': verified, 'note': note, 'set': true,
+    };
+
+List<Map<String, dynamic>> _recordsJson() => [
+      _rec(_recGithub, 'web', 'crit', 'anna-dev', _fWorkCode, ['pass', 'totp', 'passkey'],
+          addr: 'https://github.example', desc: _l('репозитории и CI', 'repositories and CI'),
+          changed: _ago(days: 41), used: _ago(mins: 12), totp: true, passkey: true, verified: _ago(days: 12),
+          note: _l('резервные коды — в карточке «Документы»', 'backup codes are in the Documents card')),
+      _rec('Google', 'web', 'norm', _ownerMail, _fPersonal, ['pass', 'totp'],
+          addr: 'https://accounts.google.example', desc: _l('почта, диск, календарь', 'mail, drive, calendar'),
+          changed: _ago(days: 95), used: 0, totp: true, verified: _ago(days: 30)),
+      _rec('Example Bank', 'biz', 'crit', _ownerLogin, _fMoney, ['pass', 'totp'],
+          addr: 'https://bank.example.com', desc: _l('интернет-банк', 'online banking'),
+          changed: _ago(days: 20), used: 0, totp: true, verified: _ago(days: 20)),
+      _rec(_recProxmox, 'srv', 'crit', 'root', _fHomeSrv, ['pass', 'ssh'],
+          addr: 'https://10.0.0.10:8006', desc: _l('гипервизор', 'hypervisor'),
+          changed: _ago(days: 60), used: 0, verified: _ago(days: 5)),
+      _rec(_l('Роутер', 'Router'), 'net', 'norm', 'admin', _fHomeNet, ['pass'],
+          addr: '10.0.0.1', desc: _l('шлюз и DHCP', 'gateway and DHCP'), changed: _ago(days: 210), used: 0),
+      _rec('NAS', 'srv', 'norm', 'anna', _fHomeSrv, ['pass', 'ssh'],
+          addr: '10.0.0.20', desc: _l('фото и бэкапы', 'photos and backups'),
+          changed: _ago(days: 33), used: 0, verified: _ago(days: 33)),
+      _rec(_l('VPN — офис', 'VPN — office'), 'net', 'crit', _l('a.smirnova', 'a.smith'), _fWorkOffice, ['pass', 'cert'],
+          addr: 'vpn.example.com', desc: _l('удалённый доступ', 'remote access'),
+          changed: _ago(days: 14), used: 0, verified: _ago(days: 14)),
+      _rec(_l('Почта — $_ownerMail', 'Mail — $_ownerMail'), 'mail', 'norm', _ownerMail, _fPersonal,
+          ['pass'], addr: 'mail.example.com', desc: _l('IMAP и SMTP', 'IMAP and SMTP'),
+          changed: _ago(days: 70), used: 0),
+      _rec(_l('Сервер сборки', 'Build server'), 'srv', 'norm', 'deploy', _fWorkSrv, ['ssh'],
+          addr: '203.0.113.15', desc: _l('раннер CI', 'CI runner'), changed: _ago(days: 8), used: _ago(hours: 3),
+          verified: _ago(days: 2)),
+      _rec(_l('PostgreSQL — прод', 'PostgreSQL — prod'), 'db', 'crit', 'app_rw', _fWorkSrv, ['pass'],
+          addr: '198.51.100.20:5432', desc: _l('основная база', 'main database'),
+          changed: _ago(days: 45), used: 0),
+      _rec(_l('Wi-Fi гостевой', 'Guest Wi-Fi'), 'net', 'norm', '', _fHomeNet, ['pass'],
+          desc: _l('для гостей', 'for visitors'), changed: _ago(days: 120), used: 0),
+      _rec(_l('Госпортал', 'Gov portal'), 'biz', 'crit', _ownerLogin, _fDocs, ['pass', 'totp'],
+          addr: 'https://gov.example', desc: _l('налоги и документы', 'taxes and documents'),
+          changed: _ago(days: 25), used: 0, totp: true),
+      _rec(_l('Таск-трекер', 'Issue tracker'), 'web', 'norm', _ownerMail, _fWorkCode, ['pass', 'passkey'],
+          addr: 'https://tracker.example.com', desc: _l('задачи команды', 'team tasks'),
+          changed: _ago(days: 3), used: _ago(hours: 1), passkey: true),
+      _rec(_l('Мониторинг', 'Monitoring'), 'srv', 'norm', 'admin', _fWorkSrv, ['pass', 'ssh'],
+          addr: '192.0.2.44:2222', desc: _l('метрики и алерты', 'metrics and alerts'),
+          changed: _ago(days: 90)),
+      _rec('DNS API', 'web', 'norm', 'api', _fWorkSrv, ['token'],
+          addr: 'https://api.example.net', desc: _l('токен для автоматизации', 'automation token'),
+          changed: _ago(days: 150), used: 0),
+      {..._rec('claude-oauth', 'srv', 'crit', '', _fWorkCode, ['token'],
+          desc: _l('токен Claude Code', 'Claude Code token'), changed: _ago(days: 10)),
+        'service': true},
+    ];
+
+Map<String, dynamic> _statusJson() => {
+      'ok': true, 'state': 'unlocked', 'present': true,
+      'records': _recordsJson().length,
+      'serial': _serial, 'fw': '5.7.1', 'ssh': true, 'device': 'yubikey',
+      'readers': 2, 'recovery': true,
+      'ports': {'yubikeys': 2, 'rutokens': 0},
+      'presence': {'touch': true, 'touch_on': true, 'proof': 'touch', 'second_channel': true, 'totp': false},
+      'wrap': {'curve': 'P-384', 'ceiling': 'P-384', 'bits': 384, 'at_ceiling': true},
+      'sync': {'on': true, 'ok_at': _ago(mins: 4), 'unsent_secs': 0},
+    };
+
+List<Map<String, dynamic>> _servers() {
+  final at = (_now() - 25 * 60) * 1000;
+  return [
+    {'host': '10.0.0.10', 'user': 'root', 'port': 22, 'deployed': true, 'hardened': true,
+      'probedAt': at, 'access': 'ok'},
+    {'host': '10.0.0.20', 'user': 'anna', 'port': 22, 'deployed': true, 'probedAt': at, 'access': 'ok'},
+    {'host': '203.0.113.15', 'user': 'deploy', 'port': 22, 'deployed': true, 'hardened': true,
+      'probedAt': at, 'access': 'ok'},
+    {'host': '10.0.0.1', 'user': 'admin', 'port': 22, 'probedAt': at, 'access': 'pw_bad'},
+    {'host': '192.0.2.44', 'user': 'admin', 'port': 2222, 'deployed': true, 'probedAt': at,
+      'access': 'key_bad'},
+  ];
+}
+
+Map<String, dynamic> _grant() => {
+      'agent': _agent, 'who': _agent, 'active': true, 'until': _now() + 3 * 3600 + 1200,
+      'scope': {'kind': 'tags', 'values': [_fWorkSrv, _fWorkCode]},
+      'reveal': false, 'edit': true, 'crit': true,
+      'tg': [_l('Команда · дежурные', 'Team · on call')], 'mail': ['work/INBOX'],
+    };
+
+Map<String, dynamic> _registry() => {
+      'ok': true,
+      'grants': [_grant()],
+      'history': [
+        {'ts': _ago(mins: 3), 'ev': 'ai_use', 'agent': _agent, 'ok': true, 'who': 'ai', 'client': 'ai:$_agent',
+          'detail': _l('ssh deploy@203.0.113.15 — перезапуск раннера', 'ssh deploy@203.0.113.15 — runner restart')},
+        {'ts': _ago(mins: 18), 'ev': 'ai_grant', 'agent': _agent, 'ok': true, 'who': 'app', 'client': 'app',
+          'detail': _l('240 мин; теги: $_fWorkSrv, $_fWorkCode; правка; одно касание',
+              '240 min; tags: $_fWorkSrv, $_fWorkCode; edit; one touch')},
+        {'ts': _ago(mins: 19), 'ev': 'ai_request', 'agent': _agent, 'ok': true, 'who': 'ai',
+          'client': 'ai:$_agent', 'detail': _l('выкатить новую версию сервиса', 'roll out the new service version')},
+        {'ts': _ago(days: 1, hours: 2), 'ev': 'ai_grant', 'agent': _agent, 'ok': true, 'who': 'app',
+          'client': 'app', 'detail': _l('60 мин; теги: $_fHomeSrv; правка', '60 min; tags: $_fHomeSrv; edit')},
+        {'ts': _ago(days: 1, hours: 2, mins: 1), 'ev': 'ai_request', 'agent': _agent, 'ok': true, 'who': 'ai',
+          'client': 'ai:$_agent', 'detail': _l('настроить бэкапы NAS', 'set up NAS backups')},
+      ],
+      'ssh_keys': [
+        {'ts': _ago(mins: 15), 'ev': 'key_grant', 'target': 'deploy@203.0.113.15', 'agent': _agent, 'ok': true},
+        {'ts': _ago(mins: 16), 'ev': 'key_grant', 'target': 'admin@192.0.2.44', 'agent': _agent, 'ok': true},
+      ],
+      'roles': {_agent: _l('DevOps-помощник', 'DevOps assistant')},
+    };
+
+Map<String, dynamic> _ev(int ts, String said, String who, {String target = '', String detail = '',
+        bool ok = true, String ev = 'ai_use'}) =>
+    {'ts': ts, 'ev': ev, 'said': said, 'who': who, 'client': who == 'ai' ? 'ai:$_agent' : who,
+      'target': target, 'detail': detail, 'ok': ok};
+
+List<Map<String, dynamic>> _audit() => [
+      _ev(_ago(mins: 3), _l('SSH-вход', 'SSH login'), 'ai', target: 'deploy@203.0.113.15',
+          detail: _l('перезапуск раннера', 'runner restart')),
+      _ev(_ago(mins: 6), _l('Выдача', 'Read'), 'ai', target: _l('Сервер сборки', 'Build server')),
+      _ev(_ago(mins: 9), _l('Отказ', 'Denied'), 'ai', target: 'Example Bank',
+          detail: _l('вне выданных папок', 'outside the granted folders'), ok: false),
+      _ev(_ago(mins: 11), _l('Касание', 'Touch'), 'ai', target: _l('PostgreSQL — прод', 'PostgreSQL — prod'),
+          detail: _l('миграция схемы, подтверждено ключом', 'schema migration, confirmed on the key')),
+      _ev(_ago(mins: 15), _l('Ключ SSH', 'SSH key'), 'ai', target: 'deploy@203.0.113.15', ev: 'key_grant'),
+      _ev(_ago(mins: 18), _l('Выдан доступ', 'Granted'), 'app', ev: 'ai_grant',
+          detail: _l('240 мин; папки: $_fWorkSrv, $_fWorkCode', '240 min; folders: $_fWorkSrv, $_fWorkCode')),
+      _ev(_ago(mins: 19), _l('Запрос', 'Request'), 'ai', ev: 'ai_request',
+          detail: _l('выкатить новую версию сервиса', 'roll out the new service version')),
+      _ev(_ago(days: 1, hours: 2), _l('Отозван', 'Revoked'), 'app', ev: 'ai_revoke'),
+    ];
+
+Map<String, dynamic> _tgAccounts() => {
+      'ok': true, 'installed': true, 'keys': true,
+      'accounts': [
+        {'account': 'main', 'title': '', 'kind': 'user', 'state': 'ready',
+          'me': {'name': _owner, 'username': 'anna_demo', 'phone_masked': '+1 555 ••• ••00'}},
+      ],
+      'bots': [
+        {'account': 'notify', 'kind': 'bot', 'notify': true, 'state': 'ready',
+          'username': 'xfloat_demo_bot', 'title': _l('Уведомления', 'Notifications')},
+        {'account': 'helper_bot', 'kind': 'bot', 'state': 'ready', 'username': 'team_helper_bot',
+          'title': _l('Помощник команды', 'Team helper'), 'chats': 3},
+      ],
+    };
+
+List<Map<String, dynamic>> _mail() => [
+      {'id': 'home', 'title': _l('Личная', 'Personal'), 'email': _ownerMail, 'imap_host': 'imap.example.com'},
+      {'id': 'work', 'title': _l('Рабочая', 'Work'), 'email': _l('a.smirnova@example.org', 'a.smith@example.org'),
+        'imap_host': 'mail.example.org'},
+    ];
+
+Map<String, dynamic> _google() => {
+      'ok': true,
+      'clients': [{'record': 'Google OAuth · xfloat-demo', 'project': 'xfloat-demo', 'in_vault': true}],
+      'accounts': [
+        {'email': _ownerMail, 'services': ['gmail', 'drive', 'calendar'], 'filters': true, 'crit': false},
+      ],
+    };
+
+Map<String, dynamic> _backupTargets() => {
+      'ok': true,
+      'cards': [
+        {'serial': _serial, 'fw': '5.7.1', 'has_vault': true, 'current': true, 'pin_retries': 3,
+          'factory': false, 'slot_vault': true, 'slot_ssh': true, 'curve': 'P-384', 'bits': 384,
+          'at_ceiling': true},
+        {'serial': _backup, 'fw': '5.7.1', 'has_vault': true, 'current': false, 'factory': false,
+          'slot_vault': true, 'slot_ssh': true, 'synced': _ago(days: 2), 'stale': false,
+          'curve': 'P-384', 'bits': 384, 'at_ceiling': true},
+      ],
+      'known': [
+        {'serial': _backup, 'synced': _ago(days: 2), 'stale': false},
+      ],
+      'tokens': const [],
+      'others': const [],
+    };
+
+Map<String, dynamic> _step(String id, String title, String why, String level, String state,
+        [String detail = '']) =>
+    {'id': id, 'title': title, 'why': why, 'level': level, 'state': state, 'detail': detail,
+      'manual': const [], 'acts': const []};
+
+Map<String, dynamic> _readiness() => {
+      'ok': true,
+      'ready': true,
+      'steps': [
+        _step('daemon', _l('Служба xFloat', 'xFloat service'),
+            _l('держит Vault открытым, отдаёт пароли браузеру и ssh', 'keeps the vault open, serves the browser and ssh'),
+            'must', 'ok', _l('запущена, автозапуск включён', 'running, starts at login')),
+        _step('key', _l('Ключ подключён', 'Key connected'),
+            _l('Vault целиком живёт на ключе', 'the whole vault lives on the key'), 'must', 'ok',
+            'YubiKey · $_serial · 5.7.1'),
+        _step('vault', _l('Vault на ключе', 'Vault on the key'),
+            _l('секреты лежат зашифрованными, открыть их может только ключ',
+                'secrets are stored encrypted; only the key can open them'),
+            'must', 'ok', _l('${_recordsJson().length} записей', '${_recordsJson().length} records')),
+        _step('creds', _l('Свои PIN, PUK и ключ управления', 'Your own PIN, PUK and management key'),
+            _l('заводские коды известны всем', 'factory codes are known to everyone'), 'must', 'ok',
+            _l('заводских кодов нет', 'no factory codes left')),
+        _step('presence', _l('Чем доказывается, что вы здесь', 'How your presence is proven'),
+            _l('критичное открывается только при вас', 'critical records open only with you present'),
+            'must', 'ok', _l('касание ключа', 'key touch')),
+        _step('wrap', _l('Стойкость защиты Vault', 'Strength of the vault protection'),
+            _l('ключ Vault закрыт по максимуму железки', 'the vault key uses the strongest option of the device'),
+            'should', 'ok', 'ECC P-384'),
+        _step('touch', _l('Касание на критичной записи', 'Touch on a critical record'),
+            _l('вредонос не коснётся ключа за вас', 'malware cannot touch the key for you'), 'should', 'ok'),
+        _step('recovery', _l('Резервный код', 'Recovery code'),
+            _l('вернёт Vault, даже если пропадут оба ключа', 'brings the vault back even if both keys are lost'),
+            'should', 'ok', _l('проверен 12 дней назад', 'checked 12 days ago')),
+        _step('backup', _l('Резервный ключ', 'Backup key'),
+            _l('потеря основного перестаёт быть катастрофой', 'losing the main key is no longer a disaster'),
+            'should', 'ok', _l('$_backup · сведён 2 дня назад', '$_backup · synced 2 days ago')),
+        _step('server_access', _l('Доступ к серверам', 'Server access'),
+            _l('устаревший пароль лучше найти заранее', 'better to find a stale password before an outage'),
+            'should', 'warn', _l('2 из 5: пароль не подходит, ключ не принят', '2 of 5: password rejected, key not accepted')),
+        _step('update', _l('Обновление xFloat', 'xFloat update'),
+            _l('в новых версиях закрываются дыры', 'new versions close holes'), 'should', 'ok',
+            _l('последняя версия', 'up to date')),
+        _step('ssh', _l('Ключ SSH на ключе', 'SSH key on the card'),
+            _l('вход на серверы без файла-ключа на диске', 'server login with no key file on disk'),
+            'option', 'ok'),
+        _step('browser', _l('Пароли в браузере', 'Passwords in the browser'),
+            _l('автозаполнение прямо с ключа', 'autofill straight from the key'), 'option', 'ok'),
+        _step('os_login', _l('Вход в компьютер по ключу', 'Computer login with the key'),
+            _l('вставили ключ — вошли', 'insert the key and you are in'), 'option', 'ok'),
+      ],
+    };
+
+/// Каких запросов демо-набор не знает — чтобы дописать, если экран
+/// попросит что-то новое (печатается в конце).
+final _unknown = <String>{};
+
+/// Сколько раз кто-то пробовал выйти мимо подмены. Должно остаться 0.
+var _leaks = 0;
+
+Future<Map<String, dynamic>> _answer(Map<String, dynamic> req) async {
+  final a = '${req['action']}';
+  switch (a) {
+    case 'status':
+      return _statusJson();
+    case 'list':
+      return {'ok': true, 'records': _recordsJson()};
+    case 'reminders':
+      return {'ok': true, 'notify': true, 'items': const []};
+    case 'policy':
+      return {'ok': true, 'autolock': true, 'lock_on_removal': true, 'idle_min': 10, 'notify': true};
+    case 'playbooks':
+      return {
+        'ok': true,
+        'playbooks': [
+          {'id': 'ssh-hardening', 'meta': {'name': 'SSH'}},
+          {'id': 'firewall', 'meta': {'name': 'Firewall'}},
+          {'id': 'restic-backup', 'meta': {'name': 'Restic'}},
+        ],
+      };
+    case 'access_registry':
+      return _registry();
+    case 'tg_accounts':
+      return _tgAccounts();
+    case 'mail_accounts':
+      return {'ok': true, 'accounts': _mail()};
+    case 'google_status':
+      return _google();
+    case 'backup_targets':
+      return _backupTargets();
+    case 'passkeys_info':
+      return {'ok': true, 'rk': true, 'pin_set': true, 'count': 4};
+    case 'sync_conflicts':
+      return {'ok': true, 'conflicts': const []};
+    case 'readiness':
+      return _readiness();
+    case 'people_list':
+      return {'ok': true, 'people': const [], 'shares': const []};
+    case 'people_access':
+      return {'ok': true, 'grants': const []};
+    case 'tg_chats':
+      return {
+        'ok': true,
+        'chats': [
+          {'id': 1, 'title': _l('Команда · дежурные', 'Team · on call'), 'kind': 'group', 'unread': 2},
+          {'id': 2, 'title': _colleague, 'kind': 'private', 'unread': 0},
+        ],
+      };
+    case 'git_sync_config':
+      return {'ok': true, 'url': 'https://git.example.com/anna/xfloat-sync.git',
+        'token_record': 'git-sync-token', 'auto': true, 'settings': true};
+    case 'audit':
+      return {'ok': true, 'events': _audit()};
+  }
+  _unknown.add(a);
+  return {'ok': false, 'error': 'demo'};
+}
+
+// ── модель и настройки ────────────────────────────────────────────────
+
+class _DemoSettings extends AppSettings {
+  /// Настоящий файл настроек не трогаем ни при каких нажатиях.
+  @override
+  void save() {}
+}
+
+class _DemoModel extends AppModel {
+  _DemoModel() {
+    status = DaemonStatus.from(_statusJson());
+    records = [for (final r in _recordsJson()) VaultRecord.from(r)];
+    autolock = true;
+    lockOnRemoval = true;
+    notify = true;
+    idleMinutes = 10;
+    primaryKey = _serial;
+    aiGrant = {'grants': [_grant()]};
+  }
+
+  /// Сцена «коснитесь ключа» — то, что модель делает при выдаче
+  /// критичной записи.
+  void waitTouch(String what) {
+    awaitingTouch = true;
+    touchHidden = false;
+    touchWhy = AppModel.whyOf('copy');
+    touchWhat = what;
+    touchSeconds = 15;
+    touchUntil = DateTime.now().add(const Duration(seconds: 12));
+    notifyListeners();
+  }
+
+  void stopTouch() {
+    awaitingTouch = false;
+    notifyListeners();
+  }
+}
+
+_DemoSettings _settings({String theme = 'brass'}) => _DemoSettings()
+  ..themeId = theme
+  ..lang = uiLang
+  ..motion = false
+  ..bg = 'dust'
+  ..servers = _servers()
+  ..favorites = [_recGithub, _recProxmox]
+  ..people = {
+    _agent: {'role': _l('DevOps-помощник', 'DevOps assistant')},
+  };
+
+Future<void> _fonts() async {
+  // Шрифты из бандла, как у живого окна; MaterialIcons — значки готовности
+  // и сцены касания (Icons.check_rounded и соседи).
+  for (final (family, paths) in const [
+    ('Golos Text', ['assets/fonts/GolosText.ttf']),
+    ('IBM Plex Mono', [
+      'assets/fonts/IBMPlexMono-Regular.ttf',
+      'assets/fonts/IBMPlexMono-Medium.ttf',
+      'assets/fonts/IBMPlexMono-SemiBold.ttf',
+    ]),
+    ('MaterialIcons', ['fonts/MaterialIcons-Regular.otf']),
+  ]) {
+    final loader = FontLoader(family);
+    for (final path in paths) {
+      loader.addFont(rootBundle.load(path).then((d) => ByteData.sublistView(d.buffer.asUint8List())));
+    }
+    await loader.load();
+  }
+  // Значки-символы (★ ☆ ✓ ▸ …) живое окно берёт из системных шрифтов, а
+  // тестовый движок подставляет вместо них пустые квадраты. Подгружаем
+  // системные шрифты символов как запасные — только для отрисовки.
+  for (final (family, path) in _symbolFonts) {
+    final f = File(path);
+    if (!f.existsSync()) continue;
+    final loader = FontLoader(family)
+      ..addFont(Future.value(ByteData.sublistView(f.readAsBytesSync())));
+    await loader.load();
+    _fallback.add(family);
+  }
+}
+
+const _symbolFonts = [
+  ('Apple Symbols', '/System/Library/Fonts/Apple Symbols.ttf'),
+  ('Arial Unicode MS', '/System/Library/Fonts/Supplemental/Arial Unicode.ttf'),
+  ('DejaVu Sans', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'),
+  ('Noto Sans Symbols 2', '/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf'),
+];
+final _fallback = <String>[];
+
+/// Подставить запасные шрифты символов во ВСЕ абзацы на экране.
+///
+/// Живое окно берёт недостающие значки (●, ★, ☆…) из системных шрифтов
+/// само, а тестовый движок рисует вместо них пустые квадраты. Тема тут не
+/// поможет: стили панелей задают семейство явно (ui()/mono()), и запасной
+/// список из темы до них не доходит. Поэтому правим уже построенные
+/// абзацы прямо перед снимком — приложение и его виджеты не меняются.
+void _patchGlyphs(RenderObject node) {
+  if (node is RenderParagraph) {
+    final patched = _withFallback(node.text);
+    if (patched != node.text) node.text = patched;
+  }
+  node.visitChildren(_patchGlyphs);
+}
+
+InlineSpan _withFallback(InlineSpan s) {
+  if (s is! TextSpan) return s;
+  final st = s.style;
+  return TextSpan(
+    text: s.text,
+    // Только у стилей со своим семейством: стиль без семейства наследует
+    // родительский список, и запасной список в нём перебил бы основной.
+    style: st?.fontFamily == null ? st : st!.copyWith(fontFamilyFallback: _fallback),
+    children: s.children?.map(_withFallback).toList(),
+    recognizer: s.recognizer,
+    mouseCursor: s.mouseCursor,
+    onEnter: s.onEnter,
+    onExit: s.onExit,
+    semanticsLabel: s.semanticsLabel,
+    locale: s.locale,
+    spellOut: s.spellOut,
+  );
+}
+
+/// Что снимаем: имя файла, вкладка, узкий ли вид, тема, подготовка.
+class _Shot {
+  final String name;
+  final int tab;
+  final bool narrow;
+  final String theme;
+  final Future<void> Function(WidgetTester, _DemoModel)? then;
+  /// Без «Избранного» — чтобы раскрытая карточка влезла в кадр.
+  final bool favs;
+  const _Shot(this.name, this.tab,
+      {this.narrow = false, this.theme = 'brass', this.then, this.favs = true});
+}
+
+void main() {
+  final shots = Platform.environment['XFLOAT_SHOTS'] == '1';
+  final key = GlobalKey();
+
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await _fonts();
+    if (shots) Directory(_out).createSync(recursive: true);
+  });
+
+  tearDownAll(() {
+    DaemonClient.fake = null;
+    AgentBin.fake = null;
+    if (_unknown.isNotEmpty) {
+      // ignore: avoid_print
+      print('демо-набор не ответил на: ${_unknown.join(', ')}');
+    }
+  });
+
+  // Сначала — что живая служба недостижима В ПРИНЦИПЕ, без всякой
+  // подмены: открыть сокет под `flutter test` нельзя, бинарь не
+  // запускается. Только после этого ставим подмену.
+  test('живая служба недостижима: сокет не открывается, бинарь не запускается', () async {
+    expect(DaemonClient.fake, isNull);
+    expect(AgentBin.fake, isNull);
+    await expectLater(DaemonClient.open(), throwsA(isA<SocketException>()));
+    final r = await DaemonClient().ask({'action': 'status'});
+    expect(r['daemon'], 'down', reason: 'запрос не должен был дойти до службы');
+    final run = await AgentBin.run(['readiness', '--json']);
+    expect(run.ok, isFalse);
+    expect(run.err, contains('tests never run'));
+
+    DaemonClient.fake = _answer;
+    AgentBin.fake = (args) async {
+      _leaks++;
+      return const AgentRun(false, '', 'demo: no agent binary');
+    };
+  });
+
+  Future<void> save(WidgetTester tester, String file) async {
+    if (!shots) return;
+    _patchGlyphs(tester.binding.renderViews.first);
+    await tester.pump();
+    final b = key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    await tester.runAsync(() async {
+      final img = await b.toImage(pixelRatio: 2);
+      final png = await img.toByteData(format: ui.ImageByteFormat.png);
+      File('$_out/$file').writeAsBytesSync(png!.buffer.asUint8List());
+      img.dispose();
+    });
+  }
+
+  /// Нажать кнопку или строку по её подписи и дать шторке раскрыться.
+  Future<void> tapText(WidgetTester tester, String text, {bool contains = false}) async {
+    final f = contains ? find.textContaining(text, findRichText: true) : find.text(text);
+    expect(f, findsWidgets, reason: 'на экране нет «$text»');
+    await tester.tap(f.first, warnIfMissed: false);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 500));
+  }
+
+  Future<void> openGithub(WidgetTester tester, _DemoModel m) async {
+    // GitHub — в «Недавних», первом экране списка: раскрываем там.
+    openCard.value = recCardKey(_recGithub, used: true);
+    // Первый кадр запускает раскрытие, следующие доводят его до конца.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 600));
+  }
+
+  final list = <_Shot>[
+    const _Shot('01-secrets', Tabs.res),
+    _Shot('02-record', Tabs.res, favs: false, then: openGithub),
+    const _Shot('03-servers', Tabs.srv),
+    const _Shot('04-ai', Tabs.access),
+    const _Shot('05-comm', Tabs.comm),
+    const _Shot('06-keys', Tabs.keys),
+    const _Shot('07-sync', Tabs.work),
+    _Shot('08-readiness', Tabs.set, then: (tester, m) async {
+      setPanePage.value = 0;
+      await tester.pump(const Duration(milliseconds: 600));
+      await tapText(tester, tr('rd_grp_done').split('%s').first, contains: true);
+    }),
+    _Shot('09-touch', Tabs.res, favs: false, then: (tester, m) async {
+      await openGithub(tester, m);
+      m.waitTouch(_recGithub);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 700));
+    }),
+    _Shot('10-help', Tabs.help, then: (tester, m) => tapText(tester, tr('h_start_t'), contains: true)),
+    _Shot('11-ai-journal', Tabs.access, then: (tester, m) => tapText(tester, tr('acc_journal'))),
+    _Shot('12-sync-setup', Tabs.work, then: (tester, m) => tapText(tester, tr('gs_setup'))),
+    const _Shot('13-secrets-light', Tabs.res, theme: 'paper'),
+    const _Shot('14-secrets-narrow', Tabs.res, narrow: true),
+    _Shot('15-record-narrow', Tabs.res, narrow: true, favs: false, then: openGithub),
+    const _Shot('16-keys-narrow', Tabs.keys, narrow: true),
+  ];
+
+  for (final lang in ['ru', 'en']) {
+    for (final s in list) {
+      testWidgets('${s.name}.$lang', (tester) async {
+        uiLang = lang;
+        // Справочники категорий и тегов держат имена на языке, при котором
+        // их создали, — пересоздаём под язык снимка.
+        catStore = defaultCats();
+        tagStore = defaultTags();
+        openCard.value = null;
+        final settings = _settings(theme: s.theme);
+        if (!s.favs) settings.favorites = [];
+        settings.apply();
+        final m = _DemoModel()..requestedTab = s.tab;
+        await tester.binding.setSurfaceSize(s.narrow ? const Size(420, 760) : const Size(kMaxWidth, 800));
+        await tester.pumpWidget(RepaintBoundary(key: key, child: App(model: m, settings: settings)));
+        await tester.pump(const Duration(milliseconds: 700));
+        await tester.pump(const Duration(milliseconds: 700));
+        if (s.then != null) await s.then!(tester, m);
+        expect(tester.takeException(), isNull, reason: '${s.name}.$lang — что-то вылезло за край');
+        await save(tester, '${s.name}.$lang.png');
+
+        m.stopTouch();
+        openCard.value = null;
+        // Шторки (журнал, git) живут в навигаторе — закрываем их до
+        // разборки сцены, иначе их таймеры переживут проверку.
+        navKey.currentState?.popUntil((r) => r.isFirst);
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pumpWidget(const SizedBox.shrink());
+        for (var i = 0; i < 4; i++) {
+          await tester.pump(const Duration(seconds: 10));
+        }
+        await tester.binding.setSurfaceSize(null);
+        expect(_leaks, 0, reason: 'экран пытался запустить бинарь агента');
+      });
+    }
+  }
+}

@@ -1,0 +1,58 @@
+---
+- hosts: all
+  become: true
+  vars:
+    # Свои адреса через ПРОБЕЛ — тот же формат, что в «Первоначальной настройке»: файл один и тот же, контракт обязан совпадать.
+    trusted_addresses: ""
+  tasks:
+    - name: Установить fail2ban
+      package:
+        name: fail2ban
+        state: present
+
+    - name: Белый список своих адресов — до включения
+      copy:
+        dest: /etc/fail2ban/jail.d/00-ignoreip.local
+        mode: "0644"
+        content: |
+          [DEFAULT]
+          ignoreip = 127.0.0.1/8 ::1 {{ trusted_addresses }}
+      notify: Перезапустить fail2ban
+
+    - name: Включить джейл sshd
+      copy:
+        dest: /etc/fail2ban/jail.d/10-sshd.local
+        mode: "0644"
+        content: |
+          [sshd]
+          enabled = true
+          maxretry = 5
+          bantime = 1h
+          findtime = 10m
+      notify: Перезапустить fail2ban
+
+    - name: Запустить и включить службу
+      service:
+        name: fail2ban
+        state: started
+        enabled: true
+
+    # ── ПРОВЕРКИ: служба жива и джейл sshd реально работает ──
+    - name: Дать хендлерам отработать
+      meta: flush_handlers
+
+    - name: ПРОВЕРКА · служба активна
+      command: systemctl is-active fail2ban
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: ПРОВЕРКА · джейл sshd включён
+      shell: fail2ban-client status sshd | grep -q "Currently banned"
+      changed_when: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+  handlers:
+    - name: Перезапустить fail2ban
+      service:
+        name: fail2ban
+        state: restarted

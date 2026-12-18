@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+    <header>
+        <span id="dot" class="dot"></span>
+        <span id="status">…</span>
+    </header>
+
+    <!-- Заблокировано, ключ в порту. PIN спросит демон нативным
+         диалогом — в попапе поля PIN нет и не будет. -->
+    <section id="unlock-box" hidden>
+        <button id="unlock" class="primary wide" data-i18n="unlockVault">Unlock the Vault</button>
+        <p class="hint" data-i18n="unlockHint">The PIN goes into a system dialog, not the browser</p>
+    </section>
+
+    <section id="nokey-box" hidden>
+        <p class="hint center" data-i18n="noKeyHint">insert your key — the Vault will open here</p>
+    </section>
+
+    <!-- Открыто: записи текущего сайта. Полный волт и настройки —
+         дело приложения, попап остаётся тонким. -->
+    <section id="vault-box" hidden>
+        <!-- Автозаполнение включено, а доступа к сайтам нет: расширение
+             не видит, какая страница открыта, и молча ничего не делает.
+             Молчаливый отказ сам по себе баг — говорим и даём кнопку. -->
+        <div id="sites-box" class="warn-box" hidden>
+            <p class="err" data-i18n="sitesNoAccess">No access to sites — the extension can't see
+                which page is open, so autofill doesn't work.</p>
+            <button id="sites-grant" class="ghost wide" data-i18n="sitesGrant">Allow access to sites</button>
+        </div>
+
+        <!-- Куда нас выкинуло автовыходом. Возврат — перезагрузка вкладки:
+             войти в неё умеет уже автозаполнение. -->
+        <div id="back-box" hidden>
+            <div class="h2row">
+                <h2 data-i18n="backTitle">Back to where you were signed out</h2>
+                <div class="h2acts">
+                    <button id="back-all" class="link" data-i18n="backAll">Reopen all</button>
+                    <button id="back-clear" class="link" data-i18n="backClear">Dismiss all</button>
+                </div>
+            </div>
+            <ul id="back-list"></ul>
+        </div>
+
+        <h2 data-i18n="hereTitle">For this site</h2>
+        <ul id="here-list"></ul>
+        <p id="why" class="hint" hidden></p>
+
+        <!-- Родня по адресу: запись на поддомене открытой страницы.
+             Показать — да, подставлять сама — нет: другой вход. -->
+        <div id="near-box" hidden>
+            <h2 class="second" data-i18n="nearTitle">Nearby addresses</h2>
+            <ul id="near-list"></ul>
+        </div>
+
+        <details id="all-details">
+            <summary data-i18n="allTitle">All records</summary>
+            <input id="q" type="search" autocomplete="off" spellcheck="false"
+                   placeholder="Search by name, login, address" data-i18n-placeholder="searchPlaceholder">
+            <ul id="all-list"></ul>
+            <p id="all-empty" class="hint" hidden data-i18n="nothingFound">nothing found</p>
+            <p id="all-more" class="hint" hidden></p>
+        </details>
+    </section>
+
+    <!-- Настройки свёрнуты нарочно: развёрнутыми три галочки с честными
+         пояснениями съедали 240 точек, и попап с тремя записями уже не
+         влезал в окно браузера без прокрутки. Что включено — видно в
+         самой строке, разворачивать ради этого не надо. -->
+    <footer>
+        <details id="opts">
+            <summary><span data-i18n="optsTitle">Settings</span><span id="opts-on"></span></summary>
+
+            <label class="toggle">
+                <input id="autofill" type="checkbox">
+                <span data-i18n="optAutofill">Autofill on page load</span>
+            </label>
+            <p class="hint" data-i18n="optAutofillHint">The login is filled in by itself. The password
+                only for a normal record: a critical one asks for the PIN and a touch
+                every time, and that can't be asked on every page without you.</p>
+            <label class="toggle sub" id="autologin-row" hidden>
+                <input id="autologin" type="checkbox">
+                <span data-i18n="optAutologin">Auto sign-in — submit the form</span>
+            </label>
+            <p class="hint sub" id="autologin-hint" hidden data-i18n="optAutologinHint">Only when the
+                password was filled in automatically, and only over https or on your own network.</p>
+
+            <label class="toggle">
+                <input id="autologout" type="checkbox">
+                <span data-i18n="optAutologout">Auto sign-out when the key is removed</span>
+            </label>
+
+            <label class="toggle">
+                <input id="passkeyCreate" type="checkbox">
+                <span data-i18n="optPasskey">Create passkeys in the Vault</span>
+            </label>
+            <p class="hint" data-i18n="optPasskeyHint">When a site offers to create a passkey, create
+                it in the Vault, not on the key itself or in the system. Signing in with
+                passkeys already in the Vault always works.</p>
+
+            <label class="toggle">
+                <input id="inlineOn" type="checkbox">
+                <span data-i18n="optInline">xFloat icon in sign-in fields</span>
+            </label>
+
+            <label class="toggle">
+                <input id="saveOfferOn" type="checkbox">
+                <span data-i18n="optSaveOffer">Offer to save passwords</span>
+            </label>
+            <p class="hint" data-i18n="optSaveOfferHint">After you sign in or sign up on a site, asks
+                “Save to xFloat?”. Critical records are never touched.</p>
+        </details>
+
+        <!-- Генератор: пароль показываем, только если на странице некуда
+             его положить. Обычно он уходит в поле и плашку «сохранить». -->
+        <div id="gen-box" hidden>
+            <input id="gen-pw" type="text" readonly spellcheck="false" autocomplete="off">
+            <div class="frow gen-row">
+                <span id="gen-note" class="hint"></span>
+                <button id="gen-copy" class="link" data-i18n="copy">Copy</button>
+            </div>
+        </div>
+
+        <div class="frow">
+            <button id="gen" class="link" data-i18n="genPassword">Generate password</button>
+            <button id="lock" class="ghost" hidden data-i18n="lock">Lock</button>
+        </div>
+    </footer>
+
+    <template id="row-tpl">
+        <li>
+            <div class="row">
+                <span class="tier"></span>
+                <span class="who">
+                    <span class="name"></span>
+                    <span class="user"></span>
+                </span>
+                <button class="fill primary" data-i18n="fill">Fill</button>
+            </div>
+            <div class="acts">
+                <button class="copy link" data-i18n="copy">Copy</button>
+                <button class="totp link" hidden data-i18n="totpCode">2FA code</button>
+                <button class="pin link" hidden></button>
+            </div>
+            <p class="row-note hint" hidden data-i18n="rowPinNote">PIN in a system dialog, then a key touch</p>
+            <p class="row-err err" hidden></p>
+            <p class="row-ok okmsg" hidden></p>
+        </li>
+    </template>
+
+    <script src="popup.js"></script>
+</body>
+</html>
