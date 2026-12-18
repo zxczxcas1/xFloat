@@ -2,12 +2,15 @@
 
 [English](README.md) · **Русский**
 
-Менеджер паролей и секретов, который открывается **только аппаратным
-ключом** — YubiKey 5 или Рутокен ЭЦП. Записи хранятся в шифре на самом
-ключе. Вынули ключ — хранилище заперто, на компьютере секретов нет.
+**Пароли, которые открываются только аппаратным ключом — для банка, семьи
+и серверов. ИИ-агенты ими пользуются, но не видят их.**
 
-Для кого: для администратора, у которого десятки серверов, панелей и
-сервисов, и для его коллег. Работает на macOS, Linux и Windows.
+<p align="center"><img src="docs/img/tour/hero.ru.webp" alt="xFloat: вставили ключ, вход в один клик, ИИ-агенты, серверы, синхронизация" width="880"></p>
+
+xFloat хранит все пароли, коды 2FA и SSH-ключи в шифре на YubiKey 5 или
+Рутокене ЭЦП. Вынули ключ — хранилище заперто, на компьютере ничего не
+осталось. Работает на macOS, Linux и Windows; открытый код
+(AGPL-3.0).
 
 Сайт и загрузка: **[xfloat.code-nox.com](https://xfloat.code-nox.com)**.
 
@@ -56,21 +59,16 @@
 - **Синхронизация — через ваш собственный git.** Никакого нашего сервера.
   В репозитории лежит только шифр, открыть его можно только вашим ключом.
 
-## В движении
-
-| | | |
-|---|---|---|
-| <img src="docs/img/tour/signin.ru.gif" alt="Вход в один клик"><br>**Вход в один клик** | <img src="docs/img/tour/ai.ru.gif" alt="ИИ-агенты по выданному доступу"><br>**ИИ-агенты по выданному доступу** | <img src="docs/img/tour/servers.ru.gif" alt="Серверы, ключи, синхронизация"><br>**Серверы, ключи, синхронизация** |
-
 ## Как выглядит
 
-| | |
-|---|---|
-| <img src="docs/img/screens/01-secrets.ru.jpg" alt="Секреты: папки, поиск, вход в один клик"><br>Секреты: папки, поиск, вход в один клик | <img src="docs/img/screens/09-touch.ru.jpg" alt="Критичное — только касанием ключа"><br>Критичное — только касанием ключа |
-| <img src="docs/img/screens/04-ai.ru.jpg" alt="ИИ-агенты работают через выданный доступ"><br>ИИ-агенты работают через выданный доступ | <img src="docs/img/screens/03-servers.ru.jpg" alt="Сервера: какие входы ещё работают"><br>Сервера: какие входы ещё работают |
-| <img src="docs/img/screens/06-keys.ru.jpg" alt="Основной и резервный ключ"><br>Основной и резервный ключ | <img src="docs/img/screens/05-comm.ru.jpg" alt="Telegram и почта в одном месте"><br>Telegram и почта в одном месте |
+| | | | |
+|:-:|:-:|:-:|:-:|
+| <a href="https://xfloat.code-nox.com/screens?lang=ru#1"><img src="docs/img/screens/01-secrets.ru.jpg" width="200" alt="Секреты"></a><br><sub>Секреты</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#2"><img src="docs/img/screens/02-record.ru.jpg" width="200" alt="Запись"></a><br><sub>Запись</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#3"><img src="docs/img/screens/09-touch.ru.jpg" width="200" alt="Касание ключа"></a><br><sub>Касание ключа</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#4"><img src="docs/img/screens/03-servers.ru.jpg" width="200" alt="Серверы"></a><br><sub>Серверы</sub> |
+| <a href="https://xfloat.code-nox.com/screens?lang=ru#5"><img src="docs/img/screens/04-ai.ru.jpg" width="200" alt="ИИ-агенты"></a><br><sub>ИИ-агенты</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#6"><img src="docs/img/screens/11-ai-journal.ru.jpg" width="200" alt="Журнал агента"></a><br><sub>Журнал агента</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#7"><img src="docs/img/screens/05-comm.ru.jpg" width="200" alt="Telegram и почта"></a><br><sub>Telegram и почта</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#8"><img src="docs/img/screens/06-keys.ru.jpg" width="200" alt="Ключи"></a><br><sub>Ключи</sub> |
+| <a href="https://xfloat.code-nox.com/screens?lang=ru#9"><img src="docs/img/screens/07-sync.ru.jpg" width="200" alt="Синхронизация"></a><br><sub>Синхронизация</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#10"><img src="docs/img/screens/08-readiness.ru.jpg" width="200" alt="Готовность"></a><br><sub>Готовность</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#11"><img src="docs/img/screens/12-sync-setup.ru.jpg" width="200" alt="Настройка git"></a><br><sub>Настройка git</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#12"><img src="docs/img/screens/10-help.ru.jpg" width="200" alt="Справка"></a><br><sub>Справка</sub> |
+| <a href="https://xfloat.code-nox.com/screens?lang=ru#13"><img src="docs/img/screens/13-secrets-light.ru.jpg" width="200" alt="Светлая тема"></a><br><sub>Светлая тема</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#14"><img src="docs/img/screens/14-secrets-narrow.ru.jpg" width="200" alt="Узкое окно"></a><br><sub>Узкое окно</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#15"><img src="docs/img/screens/15-record-narrow.ru.jpg" width="200" alt="Запись в узком окне"></a><br><sub>Запись в узком окне</sub> | <a href="https://xfloat.code-nox.com/screens?lang=ru#16"><img src="docs/img/screens/16-keys-narrow.ru.jpg" width="200" alt="Ключи в узком окне"></a><br><sub>Ключи в узком окне</sub> |
 
-Ещё: [все экраны](docs/img/screens/) · по-английски: [README.md](README.md)
+Нажмите на снимок — откроется галерея со стрелками · все файлы: [docs/img/screens](docs/img/screens/) · по-английски: [README.md](README.md)
 
 ## Что умеет
 

@@ -2,13 +2,15 @@
 
 **English** · [Русский](README.ru.md)
 
-A password and secrets manager that opens **only with a hardware key** —
-a YubiKey 5 or a Rutoken ECP. Records are stored encrypted on the key
-itself. Pull the key out and the vault is locked; no secrets stay on the
-computer.
+**Passwords that open only with a hardware key — for your bank, your family
+and your servers. AI agents can use them, but never see them.**
 
-Who it is for: an administrator with dozens of servers, panels and
-services, and their colleagues. Runs on macOS, Linux and Windows.
+<p align="center"><img src="docs/img/tour/hero.en.webp" alt="xFloat: insert the key, sign in in one click, AI agents, servers, sync" width="880"></p>
+
+xFloat keeps every password, 2FA code and SSH key encrypted on a YubiKey 5
+or a Rutoken ECP. Pull the key out — the vault is locked and nothing is
+left on the computer. Runs on macOS, Linux and Windows; open source
+(AGPL-3.0).
 
 Website and downloads: **[xfloat.code-nox.com](https://xfloat.code-nox.com)**.
 
@@ -57,21 +59,16 @@ How it differs from a regular password manager:
 - **Sync goes through your own git.** There is no server of ours. The
   repository holds only ciphertext, and only your key opens it.
 
-## In motion
-
-| | | |
-|---|---|---|
-| <img src="docs/img/tour/signin.en.gif" alt="Sign in in one click"><br>**Sign in in one click** | <img src="docs/img/tour/ai.en.gif" alt="AI agents with granted access"><br>**AI agents with granted access** | <img src="docs/img/tour/servers.en.gif" alt="Servers, keys and sync"><br>**Servers, keys and sync** |
-
 ## Screenshots
 
-| | |
-|---|---|
-| <img src="docs/img/screens/01-secrets.en.jpg" alt="Secrets: folders, search, quick sign-in"><br>Secrets: folders, search, quick sign-in | <img src="docs/img/screens/09-touch.en.jpg" alt="Critical secret: only with a touch of the key"><br>Critical secret: only with a touch of the key |
-| <img src="docs/img/screens/04-ai.en.jpg" alt="AI agents work through granted access"><br>AI agents work through granted access | <img src="docs/img/screens/03-servers.en.jpg" alt="Servers: check which logins still work"><br>Servers: check which logins still work |
-| <img src="docs/img/screens/06-keys.en.jpg" alt="Main and backup key"><br>Main and backup key | <img src="docs/img/screens/05-comm.en.jpg" alt="Telegram and mail in one place"><br>Telegram and mail in one place |
+| | | | |
+|:-:|:-:|:-:|:-:|
+| <a href="https://xfloat.code-nox.com/screens?lang=en#1"><img src="docs/img/screens/01-secrets.en.jpg" width="200" alt="Secrets"></a><br><sub>Secrets</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#2"><img src="docs/img/screens/02-record.en.jpg" width="200" alt="A record"></a><br><sub>A record</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#3"><img src="docs/img/screens/09-touch.en.jpg" width="200" alt="Key touch"></a><br><sub>Key touch</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#4"><img src="docs/img/screens/03-servers.en.jpg" width="200" alt="Servers"></a><br><sub>Servers</sub> |
+| <a href="https://xfloat.code-nox.com/screens?lang=en#5"><img src="docs/img/screens/04-ai.en.jpg" width="200" alt="AI agents"></a><br><sub>AI agents</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#6"><img src="docs/img/screens/11-ai-journal.en.jpg" width="200" alt="Agent journal"></a><br><sub>Agent journal</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#7"><img src="docs/img/screens/05-comm.en.jpg" width="200" alt="Telegram and mail"></a><br><sub>Telegram and mail</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#8"><img src="docs/img/screens/06-keys.en.jpg" width="200" alt="Keys"></a><br><sub>Keys</sub> |
+| <a href="https://xfloat.code-nox.com/screens?lang=en#9"><img src="docs/img/screens/07-sync.en.jpg" width="200" alt="Sync"></a><br><sub>Sync</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#10"><img src="docs/img/screens/08-readiness.en.jpg" width="200" alt="Readiness"></a><br><sub>Readiness</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#11"><img src="docs/img/screens/12-sync-setup.en.jpg" width="200" alt="Git setup"></a><br><sub>Git setup</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#12"><img src="docs/img/screens/10-help.en.jpg" width="200" alt="Help"></a><br><sub>Help</sub> |
+| <a href="https://xfloat.code-nox.com/screens?lang=en#13"><img src="docs/img/screens/13-secrets-light.en.jpg" width="200" alt="Light theme"></a><br><sub>Light theme</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#14"><img src="docs/img/screens/14-secrets-narrow.en.jpg" width="200" alt="Narrow window"></a><br><sub>Narrow window</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#15"><img src="docs/img/screens/15-record-narrow.en.jpg" width="200" alt="Record, narrow"></a><br><sub>Record, narrow</sub> | <a href="https://xfloat.code-nox.com/screens?lang=en#16"><img src="docs/img/screens/16-keys-narrow.en.jpg" width="200" alt="Keys, narrow"></a><br><sub>Keys, narrow</sub> |
 
-More: [all screens](docs/img/screens/) · in Russian: [README.ru.md](README.ru.md)
+Click a screenshot to open the gallery with arrows · all files: [docs/img/screens](docs/img/screens/) · in Russian: [README.ru.md](README.ru.md)
 
 ## What it does
 

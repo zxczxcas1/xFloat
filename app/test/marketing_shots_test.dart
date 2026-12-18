@@ -37,7 +37,10 @@ import 'package:xfloat/widgets/kit.dart' show openCard, recCardKey;
 import 'package:xfloat/tabs.dart';
 import 'package:xfloat/theme.dart';
 
-const _out = 'build/marketing';
+final _out = Platform.environment['XFLOAT_SHOTS_OUT'] ?? 'build/marketing';
+/// Ширина кадра для анимаций README: уже окна, чтобы не было пустого поля.
+final _shotW = double.tryParse(Platform.environment['XFLOAT_SHOTS_W'] ?? '');
+final _shotH = double.tryParse(Platform.environment['XFLOAT_SHOTS_H'] ?? '');
 
 int _now() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 int _ago({int days = 0, int hours = 0, int mins = 0}) =>
@@ -65,8 +68,11 @@ String get _fWorkSrv => _l('Работа/Сервера', 'Work/Servers');
 String get _fPersonal => _l('Личное', 'Personal');
 String get _fMoney => _l('Личное/Финансы', 'Personal/Finance');
 String get _fDocs => _l('Личное/Документы', 'Personal/Documents');
+String get _fFamily => _l('Личное/Семья', 'Personal/Family');
+String get _fShop => _l('Личное/Покупки', 'Personal/Shopping');
 
 String get _recGithub => 'GitHub';
+String get _recBank => _l('Мой банк', 'My Bank');
 String get _recProxmox => _l('Proxmox — дом', 'Proxmox — home');
 
 Map<String, dynamic> _rec(String name, String cat, String tier, String user, String tag,
@@ -93,9 +99,23 @@ List<Map<String, dynamic>> _recordsJson() => [
       _rec('Google', 'web', 'norm', _ownerMail, _fPersonal, ['pass', 'totp'],
           addr: 'https://accounts.google.example', desc: _l('почта, диск, календарь', 'mail, drive, calendar'),
           changed: _ago(days: 95), used: 0, totp: true, verified: _ago(days: 30)),
-      _rec('Example Bank', 'biz', 'crit', _ownerLogin, _fMoney, ['pass', 'totp'],
-          addr: 'https://bank.example.com', desc: _l('интернет-банк', 'online banking'),
-          changed: _ago(days: 20), used: 0, totp: true, verified: _ago(days: 20)),
+      // Обычная жизнь, не только серверы: банк, покупки, семья, кино —
+      // чтобы с первого экрана было видно, что это и для простых людей.
+      _rec(_recBank, 'biz', 'crit', _ownerLogin, _fMoney, ['pass', 'totp'],
+          addr: 'https://bank.example.com', desc: _l('интернет-банк и карты', 'online banking and cards'),
+          changed: _ago(days: 20), used: _ago(mins: 5), totp: true, verified: _ago(days: 20)),
+      _rec(_l('Маркетплейс', 'Online store'), 'web', 'norm', _ownerMail, _fShop, ['pass', 'passkey'],
+          addr: 'https://shop.example', desc: _l('заказы и доставка', 'orders and delivery'),
+          changed: _ago(days: 64), used: _ago(mins: 40), passkey: true, verified: _ago(days: 9)),
+      _rec(_l('Семейное облако', 'Family cloud'), 'web', 'norm', _ownerMail, _fFamily, ['pass', 'totp'],
+          addr: 'https://cloud.example', desc: _l('фото детей, общий календарь', 'kids photos, shared calendar'),
+          changed: _ago(days: 37), used: _ago(days: 1), totp: true),
+      _rec(_l('Онлайн-кинотеатр', 'Streaming'), 'web', 'norm', _ownerMail, _fFamily, ['pass'],
+          addr: 'https://tv.example', desc: _l('семейная подписка', 'family plan'),
+          changed: _ago(days: 180), used: _ago(days: 2)),
+      _rec(_l('Мобильный оператор', 'Mobile carrier'), 'biz', 'norm', _ownerLogin, _fPersonal, ['pass'],
+          addr: 'https://my.mobile.example', desc: _l('тариф и счёт', 'plan and bills'),
+          changed: _ago(days: 300), used: 0),
       _rec(_recProxmox, 'srv', 'crit', 'root', _fHomeSrv, ['pass', 'ssh'],
           addr: 'https://10.0.0.10:8006', desc: _l('гипервизор', 'hypervisor'),
           changed: _ago(days: 60), used: 0, verified: _ago(days: 5)),
@@ -147,7 +167,7 @@ Map<String, dynamic> _statusJson() => {
     };
 
 List<Map<String, dynamic>> _servers() {
-  final at = (_now() - 25 * 60) * 1000;
+  final at = (_now() - 3 * 60) * 1000;
   return [
     {'host': '10.0.0.10', 'user': 'root', 'port': 22, 'deployed': true, 'hardened': true,
       'probedAt': at, 'access': 'ok'},
@@ -199,7 +219,7 @@ List<Map<String, dynamic>> _audit() => [
       _ev(_ago(mins: 3), _l('SSH-вход', 'SSH login'), 'ai', target: 'deploy@203.0.113.15',
           detail: _l('перезапуск раннера', 'runner restart')),
       _ev(_ago(mins: 6), _l('Выдача', 'Read'), 'ai', target: _l('Сервер сборки', 'Build server')),
-      _ev(_ago(mins: 9), _l('Отказ', 'Denied'), 'ai', target: 'Example Bank',
+      _ev(_ago(mins: 9), _l('Отказ', 'Denied'), 'ai', target: _recBank,
           detail: _l('вне выданных папок', 'outside the granted folders'), ok: false),
       _ev(_ago(mins: 11), _l('Касание', 'Touch'), 'ai', target: _l('PostgreSQL — прод', 'PostgreSQL — prod'),
           detail: _l('миграция схемы, подтверждено ключом', 'schema migration, confirmed on the key')),
@@ -417,7 +437,7 @@ _DemoSettings _settings({String theme = 'brass'}) => _DemoSettings()
   ..motion = false
   ..bg = 'dust'
   ..servers = _servers()
-  ..favorites = [_recGithub, _recProxmox]
+  ..favorites = [_recBank, _l('Госпортал', 'Gov portal'), _l('Семейное облако', 'Family cloud'), _l('Маркетплейс', 'Online store'), _recGithub, _recProxmox]
   ..people = {
     _agent: {'role': _l('DevOps-помощник', 'DevOps assistant')},
   };
@@ -593,8 +613,11 @@ void main() {
       await tapText(tester, tr('rd_grp_done').split('%s').first, contains: true);
     }),
     _Shot('09-touch', Tabs.res, favs: false, then: (tester, m) async {
-      await openGithub(tester, m);
-      m.waitTouch(_recGithub);
+      openCard.value = recCardKey(_recBank, used: true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 600));
+      m.waitTouch(_recBank);
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 700));
     }),
@@ -606,6 +629,49 @@ void main() {
     _Shot('15-record-narrow', Tabs.res, narrow: true, favs: false, then: openGithub),
     const _Shot('16-keys-narrow', Tabs.keys, narrow: true),
   ];
+
+  // Встреча ключа на воротах — кадрами для GIF: «вставьте ключ», потом
+  // ключ появляется и доигрывается оборот. XFLOAT_ANIM=1.
+  final anim = Platform.environment['XFLOAT_ANIM'] == '1';
+  for (final lang in ['ru', 'en']) {
+    testWidgets('gate-insert.$lang', (tester) async {
+      if (!anim) return;
+      uiLang = lang;
+      catStore = defaultCats();
+      tagStore = defaultTags();
+      final settings = _settings()..motion = true;
+      settings.apply();
+      final m = _DemoModel();
+      m.status = DaemonStatus.from({..._statusJson(), 'state': 'locked', 'present': false, 'serial': null});
+      final dir = '$_out/gate-insert.$lang';
+      Directory(dir).createSync(recursive: true);
+      await tester.binding.setSurfaceSize(Size(_shotW ?? 880, _shotH ?? 640));
+      await tester.pumpWidget(RepaintBoundary(key: key, child: App(model: m, settings: settings)));
+      var n = 0;
+      Future<void> frames(int count) async {
+        for (var i = 0; i < count; i++) {
+          await tester.pump(const Duration(milliseconds: 1000 ~/ 15));
+          _patchGlyphs(tester.binding.renderViews.first);
+          final b = key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+          await tester.runAsync(() async {
+            final img = await b.toImage(pixelRatio: 1.5);
+            final png = await img.toByteData(format: ui.ImageByteFormat.png);
+            File('$dir/${(n++).toString().padLeft(4, '0')}.png').writeAsBytesSync(png!.buffer.asUint8List());
+            img.dispose();
+          });
+        }
+      }
+      await frames(30);
+      m.status = DaemonStatus.from({..._statusJson(), 'state': 'locked', 'present': true});
+      m.notifyListeners();
+      await frames(75);
+      await tester.pumpWidget(const SizedBox.shrink());
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(seconds: 10));
+      }
+      await tester.binding.setSurfaceSize(null);
+    });
+  }
 
   for (final lang in ['ru', 'en']) {
     for (final s in list) {
@@ -620,7 +686,7 @@ void main() {
         if (!s.favs) settings.favorites = [];
         settings.apply();
         final m = _DemoModel()..requestedTab = s.tab;
-        await tester.binding.setSurfaceSize(s.narrow ? const Size(420, 760) : const Size(kMaxWidth, 800));
+        await tester.binding.setSurfaceSize(s.narrow ? const Size(420, 760) : Size(_shotW ?? kMaxWidth, _shotH ?? 800));
         await tester.pumpWidget(RepaintBoundary(key: key, child: App(model: m, settings: settings)));
         await tester.pump(const Duration(milliseconds: 700));
         await tester.pump(const Duration(milliseconds: 700));

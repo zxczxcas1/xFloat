@@ -2,7 +2,6 @@
 // кодом с зашитым порядком (пароль → проверка ключа → закрытие пароля).
 // Пароль сервера вводится здесь на один вызов, уходит демону, не хранится.
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -214,7 +213,7 @@ class ServersPane extends StatelessWidget {
     var n = 0;
     return LayoutBuilder(builder: (context, cs) {
       final side = compact ? 13.0 : 18.0;
-      final extra = math.max(0.0, cs.maxWidth - side * 2 - 660);
+      const extra = 0.0;
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Padding(
           padding: EdgeInsets.fromLTRB(side, 18, side + extra, 10),
