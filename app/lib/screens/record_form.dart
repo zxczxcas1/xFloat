@@ -21,24 +21,12 @@ const _authIcons = {
   'fido': 'touch', 'token': 'doc', 'cert': 'shield',
 };
 
-/// Методы доступа карточки (v2): каким каналом ходит логин/пароль. Порядок
-/// — как в селекторе формы. Значок совпадает с карточкой в «Секретах»
-/// (ssh — ключ, остальное — замок), чтобы форма и список читались одним
-/// словарём.
-/// Тип доступа решает, ЧЕМ его открывать: карточка рисует кнопки по нему,
-/// а не по своей категории (`_accessLaunchers` в vault_pane).
-// «БД» — пароль базы данных (MySQL, PostgreSQL…): адрес host:порт, логин
-// и пароль; открывать нечем — пароль берут копированием или ИИ через
-// xfloat_run (секрет в переменной окружения).
-// «Токен» — ключ API, выданный сервисом: логина у него часто нет
-// (поле зовётся «Аккаунт» и может быть пустым), придумывать значение
-// незачем, а срок вместо «сменить до» — «истекает».
-const _methodKinds = ['web', 'ssh', 'db', 'rdp', 'smb', 'vnc', 'winbox', 'token'];
+const _methodKinds = ['web', 'ssh', 'db', 'rdp', 'smb', 'vnc', 'winbox', 'token', 'other'];
 
 /// Тип входа одним словом для формы. У токена в общем словаре —
 /// множественное «Токены» (заголовок группы в «Секретах»), а чип формы
 /// называет ОДИН вход.
-String _kindWord(String k) => k == 'token' ? tr('f_k_token') : tr('v2_k_$k');
+String _kindWord(String k) => k == 'token' ? tr('f_k_token') : k == 'other' ? tr('f_k_other') : tr('v2_k_$k');
 
 /// Закрытый SSH-ключ входа в форме: что сохранено (отпечаток) и что с ним
 /// сделать. Текст ключа не показывается никогда — ни новый, ни прежний
@@ -369,9 +357,7 @@ Future<void> openRecordForm(BuildContext context, AppModel model,
         ]);
       }
 
-      /// Компактный редактор ДОПОЛНИТЕЛЬНОГО доступа: метод + логин +
-      /// секрет (obscure) + уровень, и «×» — убрать. Секрет по индексу
-      /// уедет в `secrets`, служба запечатает его под уровнем доступа.
+      late final List<Widget> Function(_Life, String) tokenLife;
       Widget accessEditor(int i, _AccessDraft d) => Container(
             margin: const EdgeInsets.only(bottom: 8),
             padding: const EdgeInsets.all(11),
@@ -403,7 +389,7 @@ Future<void> openRecordForm(BuildContext context, AppModel model,
                       controller: d.login,
                       style: ui(t, 12.5),
                       cursorColor: t.acc,
-                      decoration: deco(d.kind == 'token' ? tr('f_account_hint') : 'user')),
+                      decoration: deco(d.kind == 'token' || d.kind == 'other' ? tr('f_account_hint') : 'user')),
                   const SizedBox(height: 8),
                   // Адрес доступа: пусто — «как у карточки». Подпись это и
                   // говорит, чтобы поле не выглядело обязательным.
@@ -421,7 +407,7 @@ Future<void> openRecordForm(BuildContext context, AppModel model,
                       cursorColor: t.acc,
                       decoration: deco(tr('f_acc_label_hint'))),
                   const SizedBox(height: 8),
-                  if (d.kind != 'web' && d.kind != 'token')
+                  if (d.kind != 'web' && d.kind != 'token' && d.kind != 'other')
                     if (jumpPick(d.jump, (v) => d.jump = v) case final w?) ...[
                       Row(children: [
                         Text(tr('f_jump'), style: ui(t, fMeta, color: t.ink3)),
@@ -464,7 +450,11 @@ Future<void> openRecordForm(BuildContext context, AppModel model,
                     isOn: (v) => v == d.tier,
                     onTap: (v) => d.tier = v!,
                   ),
-                  if (d.kind != 'web' && d.kind != 'token') ...[
+                  if (d.kind == 'token') ...[
+                    const SizedBox(height: 8),
+                    ...tokenLife(d.life, d.kind),
+                  ],
+                  if (d.kind != 'web' && d.kind != 'token' && d.kind != 'other') ...[
                     const SizedBox(height: 8),
                     Wrap(children: [
                       FChip(tr('f_admin'), d.admin, icon: 'shield',
@@ -625,6 +615,7 @@ Future<void> openRecordForm(BuildContext context, AppModel model,
               decoration: deco(tr('f_used_hint')))),
         ];
       }
+      tokenLife = (l, k) => lifeEditor(l, k);
 
       // Прокручивается только содержимое: «Сохранить» и «Отмена»
       // закреплены снизу и не уезжают за край, когда раскрыта группа.
@@ -868,7 +859,9 @@ Future<void> openRecordForm(BuildContext context, AppModel model,
                         ? tr('f_none')
                         // Заголовок уже «Где используется» — без повтора.
                         : (tok && drafts.isEmpty && useds.isNotEmpty ? useds.join('; ') : lifeSum), [
-                  for (final (i, l) in lives.indexed) ...[
+                  for (final (i, l) in lives.indexed)
+                    // Доп-токены правятся в своём блоке выше — здесь не дублируем.
+                    if (i == 0 || kinds[i] != 'token') ...[
                     if (lives.length > 1)
                       Padding(
                         padding: EdgeInsets.only(bottom: 6, top: i == 0 ? 0 : 4),

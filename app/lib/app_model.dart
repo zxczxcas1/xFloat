@@ -98,6 +98,14 @@ class AppModel extends ChangeNotifier {
               if (a.expSoon) a
       ].length;
 
+  /// Токены, которые сервис перестал принимать (проверка службы) — для трея.
+  int get tokenDeadCount => [
+        for (final r in records)
+          if (!r.service)
+            for (final a in r.creds)
+              if (a.isToken && a.checkState == 'dead') a
+      ].length;
+
   void start() {
     // Всплывашка с ошибкой умеет открыть нужную вкладку — но о модели
     // не знает; отдаём ей ровно один способ это сделать.
@@ -676,6 +684,16 @@ class AppModel extends ChangeNotifier {
   /// пускает ли наш ключ. [quiet] — без проверки ключа: такая проба не
   /// просит ни подписи, ни касания (фон после разблокировки). Полная —
   /// одно касание на всю пачку, недостижимые отваливаются по таймауту.
+  /// Проверить токен у сервиса («жив ли»). Пустой [id] — все обычные.
+  /// Критичный — с касанием, отсюда и терпение. Список перечитываем:
+  /// метка едет с ним.
+  Future<Map<String, dynamic>> tokenCheck([String id = '']) async {
+    final r = await client.ask({'action': 'token_check', if (id.isNotEmpty) 'id': id},
+        patience: const Duration(seconds: 90));
+    if (r['ok'] == true) await refreshList();
+    return r;
+  }
+
   /// «Проверить доступ»: пускает ли сервер записанным ключом и паролем.
   Future<Map<String, dynamic>> accessCheck(List<Map<String, dynamic>> servers) =>
       client.ask({'action': 'access_check', 'servers': servers},

@@ -5,7 +5,7 @@ import 'dart:math' as math;
 
 import 'dart:io';
 
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide Step;
 
 import '../app_model.dart';
 import '../bio.dart';
@@ -43,6 +43,7 @@ const _setPages = [
   ('sp_proof', 'touch'),
   ('sp_key', 'key'),
   ('sp_here', 'monitor'),
+  ('sp_browsers', 'globe'),
   ('sp_svc', 'gear'),
 ];
 
@@ -365,6 +366,7 @@ class _SetPaneState extends State<SetPane> {
           // отложенного может не быть вовсе.
           _HiddenReminders(model: model),
       ]), const SizedBox(height: 12), _ShowWhat(settings: settings)],
+      [_BrowsersPage(model: model)],
       [SetGroup(tr('grp_svc'), [
           SetRow(tr('up_t'), tr('up_s'),
               flat: true,
@@ -1672,6 +1674,76 @@ class _SetPaneState extends State<SetPane> {
 /// Готовность рабочего места в Настройках: коротко — сколько осталось,
 /// и кнопка в тот же мастер. Считается при открытии вкладки, потому что
 /// состояние меняется снаружи (браузер закрыли, ключ вынули).
+/// Страница «Браузеры»: строки готовности `browser_*` — ВСЕ, и готовые
+/// тоже: здесь смотрят, что где стоит, а не только что сломано. Строка та
+/// же, что в «Готовности», с теми же кнопками («Подключить», «Поставить»,
+/// «Обновить расширение») и «Не использую».
+class _BrowsersPage extends StatefulWidget {
+  final AppModel model;
+  const _BrowsersPage({required this.model});
+
+  @override
+  State<_BrowsersPage> createState() => _BrowsersPageState();
+}
+
+class _BrowsersPageState extends State<_BrowsersPage> {
+  final _setup = SetupModel();
+
+  @override
+  void initState() {
+    super.initState();
+    _setup.refresh();
+  }
+
+  @override
+  void dispose() {
+    _setup.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).extension<Tk>()!;
+    return ListenableBuilder(
+      listenable: _setup,
+      builder: (context, _) {
+        final head = Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Text(tr('br_sub'), style: ui(t, 11.5, color: t.ink3)),
+        );
+        if (_setup.loading || _setup.failure != null) {
+          return Column(crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [head, ReadinessList(_setup, widget.model)]);
+        }
+        final all = [for (final s in _setup.steps) if (s.id.startsWith('browser')) s];
+        // Сперва то, с чем есть дело, потом работающие, скрытые — в конце.
+        int rank(Step s) => _setup.isOff(s) ? 2 : s.done ? 1 : 0;
+        final list = [...all]..sort((a, b) => rank(a).compareTo(rank(b)));
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          head,
+          Container(
+            decoration: BoxDecoration(
+              color: t.surf2.withValues(alpha: .55),
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: t.lineSoft),
+            ),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              for (var i = 0; i < list.length; i++) ...[
+                if (i > 0) Container(height: 1, color: t.lineSoft),
+                StepCard(list[i], _setup, widget.model, key: ValueKey(list[i].id)),
+              ],
+            ]),
+          ),
+          const SizedBox(height: 12),
+          Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            Btn(tr('rd_recheck2'), icon: 'rotate', onTap: _setup.refresh),
+          ]),
+        ]);
+      },
+    );
+  }
+}
+
 class _ReadinessCard extends StatefulWidget {
   final AppModel model;
   const _ReadinessCard({required this.model});

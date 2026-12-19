@@ -74,7 +74,8 @@ class TrayService with TrayListener, WindowListener, WidgetsBindingObserver {
     final tok = model.status.gate == Gate.unlocked ? model.tokenDueCount : 0;
     // Метка в углу: просрочка, истекающие токены, плейбуки — и правки,
     // что не ушли в синхронизацию дольше 10 минут (п. 25).
-    final warn = rot > 0 || tok > 0 || model.pbDueCount > 0 || model.status.syncStale;
+    final dead = model.status.gate == Gate.unlocked ? model.tokenDeadCount : 0;
+    final warn = rot > 0 || tok > 0 || dead > 0 || model.pbDueCount > 0 || model.status.syncStale;
     // Тёмная тема системы → тёмный меню-бар → светлый «x» (-d).
     final dark = _darkPanel();
     if (Platform.isMacOS) {
@@ -149,10 +150,14 @@ class TrayService with TrayListener, WindowListener, WidgetsBindingObserver {
     final rot = model.status.gate == Gate.unlocked ? model.rotOverdueCount : 0;
     // Сроки токенов видны только в открытом Vault — как и просрочка смен.
     final tok = model.status.gate == Gate.unlocked ? model.tokenDueCount : 0;
+    // Мёртвые токены (проверка «жив ли») — отдельной строкой: это не срок,
+    // а то, что уже сломалось.
+    final dead = model.status.gate == Gate.unlocked ? model.tokenDeadCount : 0;
     final pb = model.pbDueCount;
     final warn = [
       if (rot > 0) '${tr('tray_rot')}: $rot',
       if (tok > 0) '${tr('tray_tok')}: $tok',
+      if (dead > 0) '${tr('tray_tok_dead')}: $dead',
       if (pb > 0) '${tr('tray_pb')}: $pb',
     ].join(' · ');
     await _tip('xFloat — ${_state()}${warn.isEmpty ? '' : ' · $warn'}');
@@ -166,6 +171,7 @@ class TrayService with TrayListener, WindowListener, WidgetsBindingObserver {
       if (rot > 0) MenuItem(key: 'rot', label: '⚠ ${tr('tray_rot')}: $rot'),
       // Истекающие токены — во вкладку API: там у каждого виден срок.
       if (tok > 0) MenuItem(key: 'tok', label: '⚠ ${tr('tray_tok')}: $tok'),
+      if (dead > 0) MenuItem(key: 'tok', label: '⚠ ${tr('tray_tok_dead')}: $dead'),
       if (pb > 0) MenuItem(key: 'pb', label: '⚠ ${tr('tray_pb')}: $pb'),
       MenuItem.separator(),
       if (st.syncOn && open) MenuItem(key: 'sync', label: tr('tray_sync_now')),

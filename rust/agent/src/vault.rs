@@ -326,7 +326,40 @@ impl Record {
         if !self.creds.is_empty() {
             return;
         }
-        let a = Access {
+        let a = self.flat_access();
+        self.primary = a.id.clone();
+        self.creds.push(a);
+    }
+
+    pub fn lift_orphan_flat(&mut self) -> bool {
+        if self.creds.is_empty() || self.tier == "crit" || self.sealed.is_some() {
+            return false;
+        }
+        if self.username.trim().is_empty() || (self.secret.is_empty() && self.passkey.is_empty()) {
+            return false;
+        }
+        let taken = self.creds.iter().any(|a| {
+            (a.kind != "token" && a.username == self.username)
+                || (!self.secret.is_empty() && a.secret == self.secret)
+                || (!self.passkey.is_empty() && a.passkey == self.passkey)
+        });
+        if taken {
+            return false;
+        }
+        let mut a = self.flat_access();
+        // Метки токенов приехали с перенесёнными входами — не этому логину.
+        a.auth.retain(|t| t != "token");
+        if a.auth.is_empty() {
+            a.auth.push("pass".into());
+        }
+        a.kind = Self::kind_of(&a.auth);
+        self.primary = a.id.clone();
+        self.creds.insert(0, a);
+        true
+    }
+
+    fn flat_access(&self) -> Access {
+        Access {
             id: Access::fresh_id(),
             kind: Self::kind_of(&self.auth),
             auth: self.auth.clone(),
@@ -352,9 +385,7 @@ impl Record {
             sshkey: String::new(),
             sshkey_sealed: None,
             sshkey_fp: String::new(),
-        };
-        self.primary = a.id.clone();
-        self.creds.push(a);
+        }
     }
 
     /// Грубый метод доступа из старых меток `auth[]`: ssh/rdp/smb — как
@@ -1752,6 +1783,37 @@ mod tests {
     /// Миграция v1→v2: критичное пересеаливается под AAD = id доступа
     /// (старый AAD-имя больше не открывает), обычное переносится, schema→3,
     /// и повтор после «сброса» безопасен (идемпотентность, стабильный id).
+    #[test]
+    fn orphan_flat_login_is_lifted_once() {
+        let mut r = Record::default();
+        r.name = "Cloudflare".into();
+        r.tier = "norm".into();
+        r.username = "me@example.com".into();
+        r.secret = "pw".into();
+        r.auth = vec!["pass".into(), "token".into()];
+        let mut t = Access::default();
+        t.id = "t1".into();
+        t.kind = "token".into();
+        t.secret = "tok".into();
+        r.creds.push(t);
+        r.primary = "t1".into();
+        assert!(r.lift_orphan_flat());
+        assert_eq!(r.creds.len(), 2);
+        assert_eq!(r.primary, r.creds[0].id);
+        assert_eq!((r.creds[0].kind.as_str(), r.creds[0].username.as_str(), r.creds[0].secret.as_str()), ("web", "me@example.com", "pw"));
+        assert!(!r.creds[0].auth.contains(&"token".to_string()));
+        // Второй раз — уже не сирота.
+        assert!(!r.lift_orphan_flat());
+        // Обычный подъём оставляет копию в плоских полях — это не сирота.
+        let mut f = Record::default();
+        f.name = "x".into();
+        f.tier = "norm".into();
+        f.username = "u".into();
+        f.secret = "p".into();
+        f.lift_flat();
+        assert!(!f.lift_orphan_flat());
+    }
+
     #[test]
     fn migrate_reseal_to_id() {
         let dek_c = [9u8; 32];

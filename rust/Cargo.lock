@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "agent"
-version = "0.4.60"
+version = "0.4.61"
 dependencies = [
  "aes-gcm",
  "anyhow",

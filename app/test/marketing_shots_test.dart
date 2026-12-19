@@ -33,6 +33,7 @@ import 'package:xfloat/i18n.dart';
 import 'package:xfloat/main.dart';
 import 'package:xfloat/models.dart';
 import 'package:xfloat/screens/set_pane.dart' show setPanePage;
+import 'package:xfloat/screens/record_form.dart' show openRecordForm;
 import 'package:xfloat/widgets/kit.dart' show openCard, recCardKey;
 import 'package:xfloat/tabs.dart';
 import 'package:xfloat/theme.dart';
@@ -48,6 +49,49 @@ int _ago({int days = 0, int hours = 0, int mins = 0}) =>
 
 /// Строка на двух языках: демо-набор целиком следует за `uiLang`.
 String _l(String ru, String en) => uiLang == 'en' ? en : ru;
+
+final _changes = Platform.environment['XFLOAT_CHANGES'] == '1';
+
+Map<String, dynamic> _acc(String id, String kind, String user, {String label = '', String tier = 'norm',
+        int changeBy = 0, List<String> used = const [], String check = '', String note = '',
+        bool checkable = false, List<String> auth = const ['pass']}) =>
+    {
+      'id': id, 'kind': kind, 'auth': auth, 'username': user, 'addr': '', 'tier': tier,
+      'label': label, 'set': true, 'changed': _ago(days: 30), 'change_by': changeBy,
+      'due_at': changeBy, 'rotate_days': 0, 'used_in': used, 'checkable': checkable,
+      'check': check.isEmpty ? null : {'state': check, 'at': _ago(hours: 2), 'note': note},
+    };
+
+List<Map<String, dynamic>> _changeRecords() => [
+      {
+        ..._rec('Cloudflare', 'web', 'norm', _ownerMail, _fWorkSrv, ['pass', 'totp', 'token'],
+            addr: 'https://dash.cloudflare.com', desc: _l('кабинет и токены API', 'dashboard and API tokens'),
+            changed: _ago(days: 40), used: _ago(mins: 30), totp: true),
+        'primary': 'cf-web',
+        'creds': [
+          _acc('cf-web', 'web', _ownerMail, auth: ['pass', 'totp']),
+          _acc('cf-ddns', 'token', 'dns', label: _l('DDNS дома — DNS example.com', 'Home DDNS — DNS example.com'),
+              changeBy: _now() + 200 * 86400, checkable: true, check: 'ok',
+              used: [_l('домашний сервер: ~/.config/ddns/cloudflare.json', 'home server: ~/.config/ddns/cloudflare.json')]),
+          _acc('cf-stats', 'token', '', label: _l('Статистика — только чтение', 'Stats — read only'),
+              changeBy: _now() + 9 * 86400, checkable: true, check: 'dead',
+              note: _l('Cloudflare не принимает токен', 'Cloudflare does not accept the token'),
+              used: [_l('бот сводки', 'summary bot')]),
+          _acc('cf-ai', 'token', '', label: _l('Управление для ИИ', 'Management for AI'), tier: 'crit',
+              changeBy: _now() + 364 * 86400, checkable: true),
+        ],
+      },
+      {
+        ..._rec(_l('Ноутбук Анны', 'Anna\'s laptop'), 'srv', 'norm', 'anna', _fHomeSrv, ['pass'],
+            desc: _l('всё по ноутбуку', 'everything about the laptop'), changed: _ago(days: 90), used: _ago(mins: 1)),
+        'primary': 'nb-os',
+        'creds': [
+          _acc('nb-os', 'web', 'anna', label: _l('вход в систему', 'OS login')),
+          _acc('nb-bios', 'other', '', label: 'BIOS'),
+          _acc('nb-disk', 'other', '', label: _l('ключ шифрования диска', 'disk encryption key'), tier: 'crit'),
+        ],
+      },
+    ];
 
 // ── демо-набор ────────────────────────────────────────────────────────
 
@@ -153,6 +197,7 @@ List<Map<String, dynamic>> _recordsJson() => [
       {..._rec('claude-oauth', 'srv', 'crit', '', _fWorkCode, ['token'],
           desc: _l('токен Claude Code', 'Claude Code token'), changed: _ago(days: 10)),
         'service': true},
+      if (_changes) ..._changeRecords(),
     ];
 
 Map<String, dynamic> _statusJson() => {
@@ -321,8 +366,37 @@ Map<String, dynamic> _readiness() => {
         _step('ssh', _l('Ключ SSH на ключе', 'SSH key on the card'),
             _l('вход на серверы без файла-ключа на диске', 'server login with no key file on disk'),
             'option', 'ok'),
-        _step('browser', _l('Пароли в браузере', 'Passwords in the browser'),
-            _l('автозаполнение прямо с ключа', 'autofill straight from the key'), 'option', 'ok'),
+        if (!_changes)
+          _step('browser', _l('Пароли в браузере', 'Passwords in the browser'),
+              _l('автозаполнение прямо с ключа', 'autofill straight from the key'), 'option', 'ok'),
+        if (_changes) ...[
+          _step('browser_chrome', _l('Пароли в Chrome', 'Passwords in Chrome'),
+              _l('подстановка логина и пароля на страницу', 'filling the login and password into a page'),
+              'option', 'ok', _l('работает · расширение 0.4.7', 'working · extension 0.4.7')),
+          {
+            ..._step('browser_firefox', _l('Пароли в Firefox', 'Passwords in Firefox'),
+                _l('подстановка логина и пароля на страницу', 'filling the login and password into a page'),
+                'option', 'todo',
+                _l('стоит расширение 0.4.5, в xFloat уже 0.4.7 — обновите', 'extension 0.4.5 is installed, xFloat already has 0.4.7 — update it')),
+            'manual': [_l('Кнопка ниже откроет новый подписанный файл — нажмите «Обновить» и перезапустите Firefox.',
+                'The button below opens the new signed file — press “Update” and restart Firefox.')],
+            'acts': [
+              {'label': _l('Обновить расширение', 'Update the extension'), 'kind': 'app_url', 'arg': 'Firefox|file:///x.xpi'},
+              {'label': _l('Открыть Firefox', 'Open Firefox'), 'kind': 'app_url', 'arg': 'Firefox|about:debugging'},
+            ],
+          },
+          _step('browser_safari', _l('Пароли в Safari', 'Passwords in Safari'),
+              _l('подстановка логина и пароля на страницу', 'filling the login and password into a page'),
+              'option', 'todo', _l('не подключён к xFloat', 'not connected to xFloat')),
+          {
+            ..._step('tokdead:cf-stats', _l('Токен не работает', 'A token does not work'),
+                _l('сервис его не принимает — всё, что на нём работает, уже стоит',
+                    'the service rejects it — whatever runs on it has already stopped'),
+                'should', 'todo', _l('«Cloudflare · Статистика — только чтение»: Cloudflare не принимает токен',
+                    '“Cloudflare · Stats — read only”: Cloudflare does not accept the token')),
+            'acts': [{'label': _l('Открыть API', 'Open API'), 'kind': 'fix', 'arg': 'open_api'}],
+          },
+        ],
         _step('os_login', _l('Вход в компьютер по ключу', 'Computer login with the key'),
             _l('вставили ключ — вошли', 'insert the key and you are in'), 'option', 'ok'),
       ],
@@ -628,6 +702,51 @@ void main() {
     const _Shot('14-secrets-narrow', Tabs.res, narrow: true),
     _Shot('15-record-narrow', Tabs.res, narrow: true, favs: false, then: openGithub),
     const _Shot('16-keys-narrow', Tabs.keys, narrow: true),
+    if (_changes) ...[
+      const _Shot('c1-api', Tabs.api),
+      _Shot('c2-card', Tabs.res, favs: false, then: (tester, m) async {
+        openCard.value = recCardKey('Cloudflare', used: true);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump(const Duration(milliseconds: 600));
+      }),
+      _Shot('c3-form', Tabs.res, then: (tester, m) async {
+        final r = m.records.firstWhere((x) => x.name == 'Cloudflare');
+        openRecordForm(navKey.currentContext!, m, edit: r);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.pump(const Duration(milliseconds: 600));
+        // Вниз — к блокам токенов: раскрыть «Ещё доступы» и докрутить.
+        final more = find.text(tr('f_more'));
+        if (more.evaluate().isNotEmpty) {
+          await tester.ensureVisible(more.first);
+          await tester.pump(const Duration(milliseconds: 300));
+          final open = find.textContaining(tr('f_used'), findRichText: true);
+          if (open.evaluate().isEmpty) await tapText(tester, tr('f_more'));
+        }
+        final used = find.textContaining(tr('f_used'), findRichText: true);
+        if (used.evaluate().isNotEmpty) {
+          await tester.ensureVisible(used.at(used.evaluate().length > 1 ? 1 : 0));
+          await tester.pump(const Duration(milliseconds: 600));
+        }
+      }),
+      _Shot('c4-other', Tabs.res, favs: false, then: (tester, m) async {
+        openCard.value = recCardKey(_l('Ноутбук Анны', 'Anna\'s laptop'), used: true);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump(const Duration(milliseconds: 600));
+      }),
+      _Shot('c5-browsers', Tabs.set, then: (tester, m) async {
+        setPanePage.value = 5;
+        await tester.pump(const Duration(milliseconds: 700));
+        await tester.pump(const Duration(milliseconds: 700));
+      }),
+      _Shot('c6-readiness', Tabs.set, then: (tester, m) async {
+        setPanePage.value = 0;
+        await tester.pump(const Duration(milliseconds: 700));
+        await tester.pump(const Duration(milliseconds: 700));
+      }),
+    ],
   ];
 
   // Встреча ключа на воротах — кадрами для GIF: «вставьте ключ», потом

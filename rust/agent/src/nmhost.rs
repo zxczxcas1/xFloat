@@ -91,7 +91,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // argv[0] — путь, который мы сами вписали браузеру в манифест.
     // Полный argv процесса, а не хвост после имени команды: нам нужен
     // именно нулевой аргумент.
-    {
+    let browser = {
         let argv: Vec<String> = std::env::args().collect();
         let key = crate::browser::identify(&argv);
         // Windows: Chrome-семейство не называет себя в аргументах, а
@@ -102,7 +102,11 @@ pub fn run(args: &[String]) -> Result<()> {
         if let Some(key) = key {
             crate::browser::note_seen(key);
         }
-    }
+        key
+    };
+    // Какую версию расширения этот браузер назвал последней: пишем только
+    // при смене, иначе каждый опрос дёргал бы файл с fsync.
+    let mut ext_said = String::new();
 
     let stdout = Mutex::new(std::io::stdout());
 
@@ -151,7 +155,15 @@ pub fn run(args: &[String]) -> Result<()> {
         let mut stdin = std::io::stdin().lock();
         while let Some(msg) = read_frame(&mut stdin)? {
             let resp = match serde_json::from_slice::<Value>(&msg) {
-                Ok(req) => ask_daemon(&req),
+                Ok(req) => {
+                    if let (Some(key), Some(v)) = (browser, req.get("ext").and_then(Value::as_str)) {
+                        if v != ext_said && crate::browser::version_like(v) {
+                            crate::browser::note_ext(key, v);
+                            ext_said = v.to_string();
+                        }
+                    }
+                    ask_daemon(&req)
+                }
                 Err(_) => json!({"ok": false, "error": "не разобрать запрос"}),
             };
             write_frame(&stdout, &resp)?;

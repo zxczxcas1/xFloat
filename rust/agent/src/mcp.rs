@@ -668,7 +668,7 @@ fn tools() -> Value {
                     "auth": {"type": "array", "items": {"type": "string"}},
                     "access": {"type": "string", "description": "id доступа карточки"},
                     "access_username": {"type": "string"}, "access_addr": {"type": "string"},
-                    "access_kind": {"type": "string"},
+                    "access_kind": {"type": "string", "description": "web, ssh, rdp, smb, vnc, winbox, db, token (ключ API сервиса) или other — значение без входа: пароль BIOS, ключ управления, пароль к ключу подписи"},
                     "access_label": {"type": "string", "description": "Назначение входа словами: «сборка, CI, бэкапы»"},
                     "access_sudo": {"type": "boolean", "description": "Учётка с правами администратора (root или в sudo)"},
                     "access_via": {"type": "string", "description": "«Ходить через»: имя записи промежуточного хоста; пустая строка — напрямую"},
@@ -688,7 +688,7 @@ fn tools() -> Value {
                 "tag": {"type": "string", "description": "Тег проекта/места, например «Работа/Серверы»"},
                 "addr": {"type": "string"}, "desc": {"type": "string"},
                 "accesses": {"type": "array", "items": {"type": "object", "properties": {
-                    "kind": {"type": "string", "enum": ["web", "ssh", "rdp", "smb", "vnc", "winbox", "db", "token"]},
+                    "kind": {"type": "string", "enum": ["web", "ssh", "rdp", "smb", "vnc", "winbox", "db", "token", "other"]},
                     "username": {"type": "string", "description": "Логин; у kind=token — аккаунт, чей это токен, необязателен"},
                     "addr": {"type": "string"},
                     "label": {"type": "string", "description": "Назначение входа"},

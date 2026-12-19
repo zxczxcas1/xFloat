@@ -85,6 +85,9 @@ pub struct Found {
     /// когда расширение действительно живо и вышло на связь.
     pub seen: Option<u64>,
     pub page: &'static str,
+    /// Версия расширения, которую оно само назвало мосту ЭТОГО браузера
+    /// при последнем опросе. `None` — с новым мостом ещё не говорило.
+    pub ext_ver: Option<String>,
 }
 
 /// Установлен ли браузер НА САМОМ ДЕЛЕ.
@@ -277,6 +280,48 @@ pub fn note_seen(key: &str) {
     });
 }
 
+pub fn ext_path() -> PathBuf {
+    crate::daemon::dir().join("bridge-ext.json")
+}
+
+/// Похоже ли на версию: только цифры и точки. Строка едет из браузера.
+pub fn version_like(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// Запомнить версию расширения в браузере `key`.
+pub fn note_ext(key: &str, ver: &str) {
+    let ver = ver.trim();
+    if !version_like(ver) {
+        return;
+    }
+    let (key, ver) = (key.to_string(), ver.to_string());
+    crate::daemon::state_update(&ext_path(), move |v| {
+        if !v.is_object() {
+            *v = serde_json::json!({});
+        }
+        v[key] = serde_json::json!(ver);
+    });
+}
+
+/// Сравнить версии «0.4.5» и «0.4.7» по числам. Нечисловое — как 0.
+pub fn ver_older(a: &str, b: &str) -> bool {
+    let n = |s: &str| s.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let (mut x, mut y) = (n(a), n(b));
+    let len = x.len().max(y.len());
+    x.resize(len, 0);
+    y.resize(len, 0);
+    x < y
+}
+
+fn read_map(path: PathBuf) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
 fn seen_map() -> serde_json::Map<String, serde_json::Value> {
     std::fs::read_to_string(seen_path())
         .ok()
@@ -288,6 +333,7 @@ fn seen_map() -> serde_json::Map<String, serde_json::Value> {
 /// Инвентарь браузеров для мастера и индикатора готовности. Ничего не меняет.
 pub fn status() -> Vec<Found> {
     let seen = seen_map();
+    let vers = read_map(ext_path());
     BROWSERS
         .iter()
         .map(|b| {
@@ -301,6 +347,8 @@ pub fn status() -> Vec<Found> {
                 ext: extension_loaded(b),
                 seen: seen.get(b.key).and_then(serde_json::Value::as_u64),
                 page,
+                ext_ver: vers.get(b.key).and_then(serde_json::Value::as_str)
+                    .filter(|v| version_like(v)).map(str::to_string),
             }
         })
         .collect()
@@ -662,6 +710,19 @@ pub fn uninstall() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ext_versions_compare_by_numbers() {
+        use super::{ver_older, version_like};
+        assert!(ver_older("0.4.5", "0.4.7"));
+        assert!(ver_older("0.4.9", "0.4.10"));
+        assert!(ver_older("0.4", "0.4.1"));
+        assert!(!ver_older("0.4.7", "0.4.7"));
+        assert!(!ver_older("0.5.0", "0.4.9"));
+        assert!(version_like("0.4.7"));
+        assert!(!version_like("0.4.7; rm"));
+        assert!(!version_like(""));
+    }
+
     use super::*;
 
     #[test]

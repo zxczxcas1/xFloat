@@ -5,6 +5,28 @@
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Only the latest releases are listed here.
 
+## [0.4.61] — 2026-12-19
+
+### Added
+- **Token health check:** Cloudflare, GitHub, Forgejo/Gitea and Telegram
+  bots. The service checks once a day and when you click the icon; the
+  token icon turns green when it works and red when the service rejects
+  it. A dead token shows up in Readiness and the tray. Values that only
+  look like a service token by address are not checked, so there are no
+  false red marks.
+- **Tokens in the record:** the card shows each token by purpose, with its
+  expiry, where it is used and the status icon; the form has "Expires" and
+  "Used in" for every token.
+- **"Other" login type** — a value without a login: a BIOS password, a
+  management key, a signing key passphrase. It stays out of the API tab.
+- **Settings → Browsers:** every browser with its extension version and
+  the right button. Readiness offers to update the extension when the
+  browser has an older one than xFloat ships.
+
+### Fixed
+- Moving a login into a record without logins hid that record's own login;
+  the service now brings such logins back.
+
 ## [0.4.60] — 2026-12-19
 
 ### Added
@@ -105,6 +127,27 @@ Only the latest releases are listed here.
 - Linux: the tray icon on GNOME, COSMIC and Unity.
 
 ## По-русски
+
+### [0.4.61] — 2026-12-19
+
+**Добавлено**
+- **Проверка токенов «жив ли»:** Cloudflare, GitHub, Forgejo/Gitea и боты
+  Telegram. Служба проверяет сама раз в сутки и по нажатию на значок;
+  значок зелёный — работает, красный — сервис его не принимает. Мёртвый
+  токен — в «Готовности» и трее. Значения, лишь похожие по адресу на токен
+  сервиса, не проверяются — без ложных красных меток.
+- **Токены в записи:** в карточке — назначение заголовком, срок, «где
+  используется» и значок; в форме у каждого токена свои «Истекает» и «Где
+  используется».
+- **Вид входа «Другое»** — значение без входа: пароль BIOS, ключ
+  управления, пароль к ключу подписи. Во вкладку API не попадает.
+- **Настройки → «Браузеры»:** все браузеры, версия расширения и кнопка по
+  делу. «Готовность» предлагает обновить расширение, если в браузере стоит
+  старая версия.
+
+**Исправлено**
+- Перенос входа в запись без входов прятал её собственный логин; служба
+  сама возвращает такие логины во входы.
 
 ### [0.4.60] — 2026-12-19
 

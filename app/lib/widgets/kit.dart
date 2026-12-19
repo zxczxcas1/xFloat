@@ -12,7 +12,7 @@ const double kMainW = 112;
 const double fTitle = 15, fBody = 12.5, fMeta = 11.5, fTag = 10.5;
 
 /// Порядок типов входа в фильтре.
-const kKindOrder = ['web', 'ssh', 'db', 'rdp', 'smb', 'vnc', 'winbox', 'token', 'none'];
+const kKindOrder = ['web', 'ssh', 'db', 'rdp', 'smb', 'vnc', 'winbox', 'token', 'other', 'none'];
 
 String kindIcon(String k) => switch (k) {
       'ssh' => 'term',
@@ -20,6 +20,8 @@ String kindIcon(String k) => switch (k) {
       'smb' => 'folder',
       'db' => 'db',
       'token' => 'key',
+      // «Другое» — значение без входа: пароль BIOS, ключ управления.
+      'other' => 'shield',
       'none' => 'lock',
       _ => 'globe',
     };

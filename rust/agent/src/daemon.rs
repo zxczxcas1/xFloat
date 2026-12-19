@@ -2490,11 +2490,122 @@ impl Daemon {
     }
 
     /// Список без значений: имена, категории, уровни. Секретов не отдаёт.
+    /// Обычные токены с известным сервисом: (id, сервис, адрес API, значение).
+    /// Критичные сюда не попадают — их значение без касания не открыть.
+    fn norm_tokens(&self) -> Vec<(String, crate::tokcheck::Service, String, Zeroizing<String>, u64)> {
+        match &*self.state.lock().unwrap() {
+            State::Unlocked { vault, .. } => vault.records.iter().flat_map(|r| {
+                r.creds.iter().filter(|a| a.tier != "crit" && !a.secret.is_empty())
+                    .filter_map(move |a| crate::tokcheck::service(r, a)
+                        .filter(|(s, _)| crate::tokcheck::shape_ok(*s, &a.secret))
+                        .map(|(s, b)| (a.id.clone(), s, b, Zeroizing::new(a.secret.clone()), a.changed)))
+            }).collect(),
+            State::Locked => Vec::new(),
+        }
+    }
+
+    /// Поднять «осиротевшие» плоские логины (см. `Record::lift_orphan_flat`):
+    /// один раз за запуск службы, на открытом Vault. Сначала смотрим под
+    /// чтением — правка идёт, только если есть что чинить.
+    fn repair_orphan_flats(&self) {
+        let need: Vec<String> = match &*self.state.lock().unwrap() {
+            State::Unlocked { vault, .. } => vault.records.iter()
+                .filter(|r| { let mut c = (*r).clone(); c.lift_orphan_flat() }).map(|r| r.name.clone()).collect(),
+            State::Locked => return,
+        };
+        if need.is_empty() {
+            return;
+        }
+        let names = need.clone();
+        let res = self.vault_mutate(move |v, _crit| {
+            for r in v.records.iter_mut().filter(|r| names.contains(&r.name)) {
+                r.lift_orphan_flat();
+            }
+            Ok(())
+        });
+        eprintln!("починка: логин записи снова входом — {} ({})",
+            need.join(", "), if res.get("ok").and_then(Value::as_bool) == Some(true) { "ок" } else { "не вышло" });
+    }
+
+    /// Проверить токены, у которых прошлая проверка старше суток.
+    fn token_check_due(&self) -> usize {
+        let now = crate::pwlife::now();
+        let last = crate::tokcheck::load();
+        let mut n = 0;
+        for (id, svc, base, val, changed) in self.norm_tokens() {
+            let e = last.get(&id);
+            let at = e.and_then(|e| e.get("at")).and_then(Value::as_u64).unwrap_or(0);
+            let tried = e.and_then(|e| e.get("tried")).and_then(Value::as_u64).unwrap_or(0);
+            // Значение правили после проверки — вердикт про старое, проверяем
+            // сразу. Неудачная попытка тоже считается: следующая — через сутки.
+            let at_any = at.max(tried);
+            if now.saturating_sub(at_any) < crate::tokcheck::EVERY && changed <= at {
+                continue;
+            }
+            crate::tokcheck::save(&id, &crate::tokcheck::check(svc, &base, &val), now);
+            n += 1;
+        }
+        n
+    }
+
+    /// «Проверить» из окна: один вход по id или все обычные токены.
+    /// Критичный вход — с касанием, как любая выдача критичного значения.
+    fn token_check(&self, id: Option<&str>) -> Value {
+        let now = crate::pwlife::now();
+        let Some(id) = id.filter(|s| !s.is_empty()) else {
+            let list = self.norm_tokens();
+            let n = list.len();
+            for (id, svc, base, val, _) in list {
+                crate::tokcheck::save(&id, &crate::tokcheck::check(svc, &base, &val), now);
+            }
+            return json!({"ok": true, "checked": n});
+        };
+        let found = match &*self.state.lock().unwrap() {
+            State::Locked => return locked(),
+            State::Unlocked { vault, .. } => vault.records.iter().find_map(|r| {
+                r.creds.iter().find(|a| a.id == id)
+                    .map(|a| (crate::tokcheck::service(r, a), a.tier.clone(), a.secret.clone(), a.sealed.clone()))
+            }),
+        };
+        let Some((Some((svc, base)), tier, secret, sealed)) = found else {
+            return json!({"ok": false, "error": t2("этот токен проверить нечем — сервис не известен",
+                "there is no way to check this token — unknown service")});
+        };
+        let val: Zeroizing<String> = match (tier.as_str(), sealed) {
+            ("crit", Some(sealed)) => {
+                let _touch = Touching::begin();
+                match self.card_9d_resilient(|d| {
+                    let (_n, dek_c) = d.deks()?;
+                    Ok(Zeroizing::new(sealed.open(&dek_c, id)?.to_string()))
+                }) {
+                    Ok(v) => v,
+                    Err(e) => return self.denied_or_err(e, "проверка токена"),
+                }
+            }
+            _ => Zeroizing::new(secret),
+        };
+        let v = if crate::tokcheck::shape_ok(svc, &val) {
+            crate::tokcheck::check(svc, &base, &val)
+        } else {
+            crate::tokcheck::Verdict::Unknown(t2("значение не похоже на токен этого сервиса — не проверяю",
+                "the value does not look like this service's token — not checking").into())
+        };
+        crate::tokcheck::save(id, &v, now);
+        let (state, note) = match &v {
+            crate::tokcheck::Verdict::Alive => ("ok", String::new()),
+            crate::tokcheck::Verdict::Dead(n) => ("dead", n.clone()),
+            crate::tokcheck::Verdict::Unknown(n) => ("unknown", n.clone()),
+        };
+        json!({"ok": true, "state": state, "note": note, "at": now})
+    }
+
     fn list(&self) -> Value {
         // Когда записью пользовались в последний раз — из журнала, а не
         // из нового счётчика: тот был бы вторым местом правды об одном и
         // том же и писал бы на диск на каждую выдачу.
         let used = crate::audit::last_used();
+        // Вердикты проверки токенов «жив ли» (tokcheck): секретов там нет.
+        let checks = crate::tokcheck::load();
         // Служебные записи — те, на которые ссылаются конфиги (токены
         // синка, второго канала, обновлений, авторизация Claude). Флаг
         // выводится, а не хранится: ссылку ведёт конфиг, и помечать
@@ -2562,6 +2673,17 @@ impl Daemon {
                         // Закрытый ключ входа: только отпечаток, сам ключ
                         // наружу не выходит никогда.
                         "sshkey": a.sshkey_fp,
+                        // Проверка «жив ли»: можно ли (известен сервис) и
+                        // последний вердикт {at, state, note}.
+                        // Критичное значение без касания не видно — судим по
+                        // адресу; обычное — ещё и по виду значения.
+                        "checkable": crate::tokcheck::service(r, a).is_some_and(|(s, _)|
+                            a.tier == "crit" || crate::tokcheck::shape_ok(s, &a.secret)),
+                        // Вердикт про прежнее значение не показываем: после
+                        // правки входа он ничего не говорит о новом.
+                        "check": checks.get(&a.id)
+                            .filter(|e| e.get("at").and_then(Value::as_u64).unwrap_or(0) >= a.changed)
+                            .cloned().unwrap_or(Value::Null),
                     }), a)).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>()}),
         }
@@ -7285,10 +7407,16 @@ impl Daemon {
                 // Агенту (`mcp_setup`) не дописываем: имена записей вне его
                 // выдачи ему не положены.
                 rep.steps.extend(crate::readiness::token_steps(&self.tokens_due(), crate::pwlife::now()));
+                let dead = match &*self.state.lock().unwrap() {
+                    State::Unlocked { vault, .. } => crate::tokcheck::dead(vault.records.iter()),
+                    State::Locked => Vec::new(),
+                };
+                rep.steps.extend(crate::readiness::dead_token_steps(&dead));
                 rep.to_json()
             }
             "lock" => self.lock(),
             "list" => self.list(),
+            "token_check" => self.token_check(req.get("id").and_then(Value::as_str)),
             "unlock" => {
                 // Железка запросом — для мастеров, которые точно знают,
                 // с чем работают. Без неё берётся рабочая по настройке.
@@ -9882,6 +10010,18 @@ impl Daemon {
             src.primary = src.creds.first().map(|a| a.id.clone()).unwrap_or_default();
         }
         let dst = &mut v.records[ti];
+        if dst.creds.is_empty() {
+            let has = !dst.secret.is_empty() || dst.sealed.is_some() || !dst.username.is_empty()
+                || !dst.totp.is_empty() || !dst.passkey.is_empty() || dst.blob.is_some();
+            if has {
+                if dst.tier == "crit" && dst.sealed.is_some() {
+                    v.records[fi].creds.insert(ai, acc);
+                    return Err(t2("критичную запись старого вида так не дополнить — откройте её в xFloat",
+                        "an old-style critical record cannot be extended this way — open it in xFloat").into());
+                }
+                dst.lift_flat();
+            }
+        }
         if dst.primary.is_empty() {
             dst.primary = acc.id.clone();
         }
@@ -10298,7 +10438,7 @@ impl Daemon {
                     let n = i + 1;
                     let g_ = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
                     let kind = match g_("kind").as_str() {
-                        k @ ("web" | "ssh" | "rdp" | "smb" | "vnc" | "winbox" | "db" | "token") => k.to_string(),
+                        k @ ("web" | "ssh" | "rdp" | "smb" | "vnc" | "winbox" | "db" | "token" | "other") => k.to_string(),
                         "" => "web".into(),
                         k => return json!({"ok": false, "error": format!("вход №{n}: неизвестный тип «{k}»")}),
                     };
@@ -11356,6 +11496,23 @@ pub fn run(allow_forwarded_sign: bool, extra_socket: Option<PathBuf>) -> Result<
                     use std::sync::atomic::Ordering;
                     let ticks = d.remind_ticks.fetch_add(1, Ordering::Relaxed) + 1;
                     // POLL — полторы секунды; час это ~2400 тиков.
+                    // Токены «жив ли» — раз в 10 минут (первый раз через
+                    // минуту после старта) смотрим, у кого проверка
+                    // старше суток (tokcheck::EVERY). Тики с перезапуском
+                    // считаются заново, поэтому срок меряем по времени
+                    // прошлой проверки, а не по тикам.
+                    if ticks % 400 == 40
+                        && matches!(&*d.state.lock().unwrap(), State::Unlocked { .. })
+                    {
+                        let d = Arc::clone(&d);
+                        std::thread::spawn(move || {
+                            static REPAIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !REPAIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                d.repair_orphan_flats();
+                            }
+                            d.token_check_due();
+                        });
+                    }
                     if ticks % 2400 == 0 {
                         let (unrot, inc) = d.rotation_state();
                         crate::remind::notify_if_due(unrot, inc, &d.tokens_due());

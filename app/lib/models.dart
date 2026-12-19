@@ -304,8 +304,17 @@ class Access {
   /// Отпечаток закрытого SSH-ключа входа (SHA256:…); пусто — ключа нет.
   /// Сам ключ в окно не приходит никогда.
   final String keyFp;
+  /// Проверка токена «жив ли» (служба, tokcheck.rs): известен ли сервис
+  /// и последний вердикт — 'ok' / 'dead' / 'unknown'; пусто — не проверяли.
+  final bool checkable;
+  final String checkState, checkNote;
+  final int checkAt;
   const Access(this.id, this.kind, this.username, this.tier, this.auth,
       {this.addr = '',
+      this.checkable = false,
+      this.checkState = '',
+      this.checkNote = '',
+      this.checkAt = 0,
       this.jump = '',
       this.keyFp = '',
       this.changeBy = 0,
@@ -340,6 +349,10 @@ class Access {
         dueAt: (a['due_at'] as num?)?.toInt() ?? 0,
         usedIn: [for (final x in (a['used_in'] as List? ?? const [])) x.toString()],
         keyFp: a['sshkey'] as String? ?? '',
+        checkable: a['checkable'] == true,
+        checkState: (a['check'] as Map?)?['state'] as String? ?? '',
+        checkNote: (a['check'] as Map?)?['note'] as String? ?? '',
+        checkAt: ((a['check'] as Map?)?['at'] as num?)?.toInt() ?? 0,
       );
 
   /// Срок смены прошёл или близко (`kDueSoonDays`).

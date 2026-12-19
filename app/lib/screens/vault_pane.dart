@@ -20,6 +20,7 @@ import 'record_form.dart';
 import '../theme.dart';
 import '../widgets/pin_pad.dart';
 import '../widgets/reminder.dart';
+import '../widgets/token_lead.dart';
 import 'setup_pane.dart';
 import 'share_sheet.dart';
 import 'shared_with.dart';
@@ -1393,7 +1394,7 @@ class _RowState extends State<_Row> {
       _codeTick = null;
       _code = null;
       _note = false;
-      _tokens = false;
+      _tokens = null;
     }
     _open = openCard.value == _cardKey;
   }
@@ -1509,6 +1510,8 @@ class _RowState extends State<_Row> {
       'db' => const <(String, String, String, bool)>[],
       // Токен не «открывают» — его копируют (кнопка «Копировать» в строке).
       'token' => const <(String, String, String, bool)>[],
+      // «Другое» (пароль BIOS, ключ управления) — тоже только копировать.
+      'other' => const <(String, String, String, bool)>[],
       _ => a.addr.trim().isEmpty
           ? const <(String, String, String, bool)>[]
           : [('globe', tr('open'), 'web', false)],
@@ -1980,7 +1983,8 @@ class _RowState extends State<_Row> {
   }
 
 
-  bool _note = false, _tokens = false;
+  bool _note = false;
+  bool? _tokens;
 
   bool get _fav => widget.settings.favorites.contains(widget.r.name);
   void _toggleFav() {
@@ -2019,7 +2023,7 @@ class _RowState extends State<_Row> {
     final r = widget.r;
     if (a != null) {
       final k = accKind(r, a);
-      if (k == 'token' || k == 'none' || k == 'db') return (tr('v2_copy'), 'copy', a.hasPass ? () => _copyA(a) : null);
+      if (k == 'token' || k == 'other' || k == 'none' || k == 'db') return (tr('v2_copy'), 'copy', a.hasPass ? () => _copyA(a) : null);
       final l = _accessLaunchers(a);
       if (l.isNotEmpty) return (tr('v2_enter'), kindIcon(k), () => _launchViaA(a, l.first.$3, l.first.$4));
       if (r.addr.trim().isNotEmpty) return (tr('v2_enter'), 'globe', () => _launchViaA(a, 'web', false));
@@ -2031,6 +2035,9 @@ class _RowState extends State<_Row> {
     if (l.isNotEmpty) return (tr('v2_enter'), kindIcon(k), () => _launchVia(l.first.$3, l.first.$4));
     return (tr('v2_enter'), 'globe', () => _launchVia('web', false));
   }
+
+  /// Слово вида входа для строки без назначения и логина.
+  String _kindWordV(String k) => k == 'other' ? tr('f_k_other') : tr('f_k_token');
 
   String _usedAgo() => widget.r.used > 0 ? '${tr('v2_used')} ${_ago(widget.r.used)}' : tr('v2_never');
 
@@ -2211,15 +2218,19 @@ class _RowState extends State<_Row> {
     final primaryId = r.creds.isEmpty ? '' : _primaryAccess.id;
     Widget kindBlock(String k, List<Access> list) {
       final isTok = k == 'token';
+      // «Другое» (BIOS, ключ диска) называется назначением, как токен:
+      // логина у такого значения нет, и «—» заголовком ничего не говорит.
+      final byLabel = isTok || k == 'other';
+      final tokOpen = _tokens ?? list.length <= 3;
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: isTok ? () => setState(() => _tokens = !_tokens) : null,
+          onTap: isTok ? () => setState(() => _tokens = !tokOpen) : null,
           child: SecHead(tr('v2_k_$k'), icon: kindIcon(k), count: list.length,
-              chev: isTok ? (_tokens ? .25 : 0) : null,
+              chev: isTok ? (tokOpen ? .25 : 0) : null,
               // Свёрнутые токены — по назначению или аккаунту; у токена без
               // того и другого строки нет вовсе, а не «, ,».
-              note: isTok && !_tokens
+              note: isTok && !tokOpen
                   ? [
                       for (final a in list)
                         if ((a.label.isNotEmpty ? a.label : a.username).isNotEmpty)
@@ -2227,13 +2238,19 @@ class _RowState extends State<_Row> {
                     ].join(', ')
                   : null),
         ),
-        if (!isTok || _tokens)
+        if (!isTok || tokOpen)
           for (final a in list)
-            // Токен без аккаунта называем словом «Токен», а не прочерком.
-            _way(t, k, isTok && a.username.isEmpty ? tr('f_k_token') : a.username,
-                [_accAddrShort(a.addr, r.addr), a.label].where((x) => x.isNotEmpty).join(' · '),
+            _way(t, k,
+                byLabel
+                    ? (a.label.isNotEmpty ? a.label : (a.username.isEmpty ? _kindWordV(k) : a.username))
+                    : a.username,
+                (byLabel && a.label.isNotEmpty
+                        ? [a.username, _accAddrShort(a.addr, r.addr)]
+                        : [_accAddrShort(a.addr, r.addr), a.label])
+                    .where((x) => x.isNotEmpty).join(' · '),
                 login: a.username.isNotEmpty && !isTok && k != 'none' ? () => _copyLoginA(a) : null,
-                pass: a.hasPass && !isTok && k != 'none' ? () => _copyA(a) : null,
+                // У «Другого» главная кнопка уже «Копировать» — второй не надо.
+                pass: a.hasPass && !isTok && k != 'none' && k != 'other' ? () => _copyA(a) : null,
                 code: a.hasCode ? () => _totpCopyA(a) : null,
                 main: _mainOf(a),
                 primary: a.id == primaryId && r.creds.length > 1,
@@ -2417,7 +2434,12 @@ class _RowState extends State<_Row> {
       padding: const EdgeInsets.only(bottom: 4),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
-        Lead(kindIcon(kind)),
+        // Токен с известным сервисом — значок говорит, жив ли он, и по
+        // нажатию проверяет (как во вкладке API).
+        if (life != null && life.isToken && life.checkable)
+          TokenLead(widget.model, life, kindIcon(kind), big: false)
+        else
+          Lead(kindIcon(kind)),
         const SizedBox(width: 11),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -2429,7 +2451,9 @@ class _RowState extends State<_Row> {
                 ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: box.maxWidth),
                   child: Text(user.isEmpty ? (kind == 'none' ? tr('v2_k_none') : '—') : user,
-                      maxLines: 1, overflow: TextOverflow.ellipsis, style: mono(t, fBody, color: t.ink)),
+                      maxLines: 1, overflow: TextOverflow.ellipsis,
+                      // Назначение токена — словами, а не моноширинным логином.
+                      style: kind == 'token' || kind == 'other' ? ui(t, fBody, color: t.ink) : mono(t, fBody, color: t.ink)),
                 ),
                 if (admin) Tooltip(message: tr('v2_admin_tip'), child: Tag(tr('v2_admin'), t.warn)),
                 if (primary) Tag(tr('v2_primary'), t.acc),
@@ -2480,6 +2504,9 @@ class _RowState extends State<_Row> {
       if (a.rotateDays > 0)
         TextSpan(text: trs('life_every', '${a.rotateDays} ${pluralKey(a.rotateDays, 'day2')}')),
     ];
+    if (a.isToken && a.checkable && a.checkState == 'dead') {
+      parts.insert(0, TextSpan(text: tr('tc_dead'), style: ui(t, fMeta, color: t.crit, weight: 600)));
+    }
     return [
       if (parts.isNotEmpty)
         Text.rich(

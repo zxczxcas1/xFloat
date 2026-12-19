@@ -97,6 +97,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.61" date="2026-12-19">
+      <description>
+        <p>Token health check (Cloudflare, GitHub, Forgejo, Telegram bots) with a green or red icon; expiry and usage for every token in the record; the "Other" login type; Settings → Browsers and an extension update offer in Readiness.</p>
+      </description>
+    </release>
     <release version="0.4.60" date="2026-12-19">
       <description>
         <p>The Firefox extension 0.4.7 signed by Mozilla is bundled; RSA login keys are signed with constant-time arithmetic (rsa 0.10); the README lists the encryption used.</p>

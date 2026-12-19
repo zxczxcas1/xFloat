@@ -7,6 +7,7 @@ import '../models.dart';
 import '../theme.dart';
 import '../widgets/kit.dart';
 import '../widgets/pin_pad.dart';
+import '../widgets/token_lead.dart';
 import '../widgets/ui.dart';
 import 'record_form.dart';
 import 'share_sheet.dart';
@@ -219,7 +220,18 @@ class _AccessRow extends StatelessWidget {
     // Логин и адрес: пустой логин (у токена «Аккаунт» необязателен) не
     // даёт ни «@адрес», ни висячего разделителя.
     final who = user.isEmpty ? (addr.isEmpty ? '—' : addr) : (addr.isEmpty ? user : '$user @ $addr');
-    final meta = a != null && a!.isToken ? _tokenMeta(t, a!) : null;
+    final life = a != null && a!.isToken ? _tokenMeta(t, a!) : null;
+    final tok = a != null && a!.isToken && a!.checkable ? a! : null;
+    final dead = tok != null && tok.checkState == 'dead';
+    final Widget? meta = !dead
+        ? life
+        : Row(children: [
+            Text(tr('tc_dead'), style: ui(t, fMeta, color: t.crit, weight: 600)),
+            if (life != null) ...[
+              Text.rich(const TextSpan(text: '  ·  '), style: ui(t, fMeta, color: t.ink3)),
+              Flexible(child: life),
+            ],
+          ]);
     return GestureDetector(
       onSecondaryTapDown: (d) => _menu(context, d.globalPosition, copyOnly: copyOnly),
       child: Container(
@@ -228,10 +240,13 @@ class _AccessRow extends StatelessWidget {
       decoration: glassDeco(t),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
-        Tooltip(
-          message: r.verifiedFresh ? tr('ver_tip') : '',
-          child: Lead(kindIcon(kind), big: true, tint: r.verifiedFresh ? t.ok : null),
-        ),
+        if (tok != null)
+          TokenLead(model, tok, kindIcon(kind))
+        else
+          Tooltip(
+            message: r.verifiedFresh ? tr('ver_tip') : '',
+            child: Lead(kindIcon(kind), big: true, tint: r.verifiedFresh ? t.ok : null),
+          ),
         const SizedBox(width: 11),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [

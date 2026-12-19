@@ -224,6 +224,34 @@ fn signed_xpi() -> Option<String> {
     found.pop().map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Версия подписанного файла по имени: `xfloat-0.4.7-signed.xpi` → 0.4.7.
+fn xpi_version(path: &str) -> Option<String> {
+    let name = std::path::Path::new(path).file_name()?.to_str()?;
+    let v = name.strip_prefix("xfloat-")?.strip_suffix("-signed.xpi")?;
+    crate::browser::version_like(v).then(|| v.to_string())
+}
+
+/// Версия расширения, которое лежит в xFloat (папка для Chrome-семейства).
+fn bundled_ext_version(dir: &str) -> Option<String> {
+    let txt = std::fs::read_to_string(std::path::Path::new(dir).join("manifest.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let v = v.get("version")?.as_str()?;
+    crate::browser::version_like(v).then(|| v.to_string())
+}
+
+/// Стоит ли в браузере расширение старше того, что привезла xFloat:
+/// `Some((стоит, есть))`. Firefox сравниваем с подписанным файлом — только
+/// его он и поставит; остальные — с папкой, из которой грузят распакованное.
+fn ext_outdated(firefox: bool, said: Option<&str>, ext_dir: Option<&str>) -> Option<(String, String)> {
+    let said = said?;
+    let have = if firefox {
+        xpi_version(&signed_xpi()?)?
+    } else {
+        bundled_ext_version(ext_dir?)?
+    };
+    crate::browser::ver_older(said, &have).then(|| (said.to_string(), have))
+}
+
 fn extension_dir() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let mut candidates = Vec::new();
@@ -868,10 +896,19 @@ fn rest_of_scan(
     for b in &installed {
         let talked = b.seen.is_some_and(|t| now.saturating_sub(t) < FRESH);
         let firefox = b.key == "firefox";
-        let (state, detail) = if !b.bridge {
+        let old = if talked { ext_outdated(firefox, b.ext_ver.as_deref(), ext.as_deref()) } else { None };
+        let (state, detail) = if let Some((had, have)) = &old {
+            (State::Todo, crate::f2!("стоит расширение {had}, в xFloat уже {have} — обновите",
+                "extension {had} is installed, xFloat already has {have} — update it"))
+        } else if !b.bridge {
             (State::Todo, crate::daemon::t2("не подключён к xFloat", "not connected to xFloat").to_string())
         } else if talked {
-            (State::Ok, crate::daemon::t2("работает", "working").to_string())
+            // Версию показываем: блок «Браузеры» в Настройках — место, где
+            // видно, что именно стоит, а не только «работает».
+            (State::Ok, match b.ext_ver.as_deref() {
+                Some(v) => crate::f2!("работает · расширение {v}", "working · extension {v}"),
+                None => crate::daemon::t2("работает", "working").to_string(),
+            })
         } else if b.ext == Some(false) {
             (State::Todo, crate::daemon::t2("расширение не загружено", "extension not loaded").to_string())
         } else if b.ext == Some(true) {
@@ -887,6 +924,12 @@ fn rest_of_scan(
         // про временные дополнения Firefox ни к чему.
         let manual = if !todo {
             Vec::new()
+        } else if old.is_some() && firefox {
+            vec![crate::daemon::t2("Кнопка ниже откроет новый подписанный файл — нажмите «Обновить» и перезапустите Firefox.", "The button below opens the new signed file — press “Update” and restart Firefox.")
+                .to_string()]
+        } else if old.is_some() {
+            vec![crate::daemon::t2("На странице расширений нажмите ⟳ у xFloat или перезапустите браузер — он подхватит новую версию из той же папки.", "On the extensions page press ⟳ next to xFloat or restart the browser — it picks up the new version from the same folder.")
+                .to_string()]
         } else if firefox {
             vec![if signed_xpi().is_some() {
                 crate::daemon::t2("Кнопка ниже откроет подписанный файл — нажмите «Добавить». Останется навсегда.", "The button below opens the signed file — press “Add”. It stays for good.")
@@ -915,7 +958,8 @@ fn rest_of_scan(
             if firefox && !b.app.is_empty() {
                 if let Some(xpi) = signed_xpi() {
                     acts.push(Act::new(
-                        crate::daemon::t2("Поставить расширение", "Install the extension"),
+                        if old.is_some() { crate::daemon::t2("Обновить расширение", "Update the extension") }
+                        else { crate::daemon::t2("Поставить расширение", "Install the extension") },
                         "app_url",
                         format!("{}|file://{}", b.app, xpi),
                     ));
@@ -928,7 +972,7 @@ fn rest_of_scan(
                     format!("{}|{}", b.app, b.page),
                 ));
             }
-            if let Some(p) = &ext {
+            if let Some(p) = ext.as_ref().filter(|_| old.is_none()) {
                 acts.push(Act::new(crate::daemon::t2("Показать папку расширения", "Show the extension folder"), "reveal", p));
                 acts.push(Act::new(crate::daemon::t2("Скопировать путь", "Copy the path"), "copy", p));
             }
@@ -1198,6 +1242,24 @@ pub fn token_steps(list: &[crate::pwlife::TokenDue], now: u64) -> Vec<Step> {
         .collect()
 }
 
+/// Токены, которые сервис перестал принимать (tokcheck): по пункту на каждый.
+pub fn dead_token_steps(list: &[(String, String, String)]) -> Vec<Step> {
+    use crate::daemon::t2;
+    list.iter()
+        .map(|(id, name, note)| Step {
+            id: intern(format!("tokdead:{id}")),
+            title: t2("Токен не работает", "A token does not work"),
+            why: t2("сервис его не принимает — всё, что на нём работает, уже стоит; выпустите новый на сервисе и вставьте правкой записи",
+                    "the service rejects it — whatever runs on it has already stopped; issue a new one on the service and paste it by editing the record"),
+            level: Level::Should,
+            state: State::Todo,
+            detail: if note.is_empty() { crate::f2!("«{}»", "“{}”", name) } else { crate::f2!("«{}»: {}", "“{}”: {}", name, note) },
+            manual: Vec::new(),
+            acts: vec![Act::new(t2("Открыть API", "Open API"), "fix", "open_api")],
+        })
+        .collect()
+}
+
 /// Сколько резервных ключей демон помнит (файл отметок свежести).
 fn backups_known() -> usize {
     let p = crate::daemon::dir().join("backups.json");
@@ -1271,6 +1333,13 @@ pub fn print(rep: &Report) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xpi_version_from_file_name() {
+        assert_eq!(super::xpi_version("/x/dist/xfloat-0.4.7-signed.xpi").as_deref(), Some("0.4.7"));
+        assert_eq!(super::xpi_version("/x/dist/other.xpi"), None);
+        assert_eq!(super::xpi_version("/x/dist/xfloat-0.4.7;x-signed.xpi"), None);
+    }
+
     use super::*;
 
     fn step(id: &'static str, level: Level, state: State) -> Step {

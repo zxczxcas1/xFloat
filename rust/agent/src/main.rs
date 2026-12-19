@@ -63,6 +63,7 @@ mod telegram;
 mod tg_bot;
 mod tg_fmt;
 mod tg_user;
+mod tokcheck;
 mod token;
 mod totp;
 mod update;
