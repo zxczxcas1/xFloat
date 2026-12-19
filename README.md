@@ -110,16 +110,16 @@ Click a screenshot to open the gallery with arrows · all files: [docs/img/scree
 
 ```mermaid
 flowchart LR
-    key["Hardware key<br/>YubiKey or Rutoken<br/>encrypted Vault"]
+    key["Hardware key<br/>YubiKey or Rutoken<br/>Vault: AES-256-GCM"]
     svc["xFloat service<br/>on the computer"]
     app["xFloat window"]
     ext["Browser extension"]
     ai["AI agents (MCP)"]
     ssh["ssh, git, servers"]
-    git[("Your private git<br/>ciphertext only")]
+    git[("Your private git<br/>AES-256-GCM ciphertext only")]
     tg["Telegram and mail"]
 
-    key <-- "PIN and touch" --> svc
+    key <-- "PIN and touch<br/>ECDH P-384 / GOST VKO" --> svc
     svc <--> app
     svc <-- "bridge" --> ext
     svc <-- "granted access" --> ai
@@ -138,6 +138,19 @@ The main points:
   itself puts the password on the clipboard — the window never sees it.
 - The vault locks itself: when the key is pulled out or after 10 minutes
   idle (the period can be changed in settings).
+
+### Encryption
+
+| What | Protected by |
+|---|---|
+| Vault records | **AES-256-GCM**. Two data keys: a regular one for the whole Vault and a critical one — a second layer on critical records; it is never kept in memory and is recovered from the key for every request |
+| Data keys | Wrapped by a key that never leaves the device. YubiKey — **ECDH P-384** in slot 9D (PIN every time, touch). Rutoken — **GOST R 34.10-2012 (512-bit), VKO**. **HKDF-SHA-256** derives separate wrapping keys for the regular and the critical key from the shared secret |
+| Recovery code | 24 words (256 bits) → **Argon2id** (256 MB of memory, 3 passes) → wrapping key |
+| Sync | git only receives AES-256-GCM ciphertext; the server cannot see the contents |
+| Sharing records | A file under **AES-256-GCM**, key from Argon2id over 12 words; the file and the words go through different channels |
+| Updates | **Ed25519** signature (SSHSIG) by the owner's key + **SHA-256** and size of every file |
+
+No home-made cryptography: only the open-source RustCrypto libraries.
 
 In detail, with diagrams — [docs/how-it-works.en.md](docs/how-it-works.en.md).
 

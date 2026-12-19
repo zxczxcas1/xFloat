@@ -5,6 +5,22 @@
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Only the latest releases are listed here.
 
+## [0.4.60] — 2026-12-19
+
+### Added
+- **Firefox extension 0.4.7, signed by Mozilla:** the xFloat icon in login
+  fields, "Save to xFloat?", the password generator and two languages —
+  the same as in Chrome. Installed with one button from Readiness; the
+  file is also attached to the release.
+- **README and "How it works":** an encryption table — AES-256-GCM,
+  ECDH P-384 / GOST VKO, HKDF-SHA-256, Argon2id, Ed25519; updates come
+  from GitHub without a token.
+
+### Security
+- **Signing in with an RSA key from the Vault now uses `rsa` 0.10** with
+  constant-time arithmetic (Marvin attack, GHSA-c38w-74pg-36hr). The
+  practical risk was low: one signature per sign-in, computed locally.
+
 ## [0.4.59] — 2026-12-19
 
 ### Added
@@ -89,6 +105,22 @@ Only the latest releases are listed here.
 - Linux: the tray icon on GNOME, COSMIC and Unity.
 
 ## По-русски
+
+### [0.4.60] — 2026-12-19
+
+**Добавлено**
+- **Расширение для Firefox 0.4.7, подписанное Mozilla:** значок xFloat в
+  полях входа, «Сохранить в xFloat?», генератор паролей, два языка — то же,
+  что в Chrome. Ставится одной кнопкой из «Готовности»; файл есть и в
+  выпуске.
+- **README и «Как это работает»:** таблица шифрования — AES-256-GCM,
+  ECDH P-384 / ГОСТ VKO, HKDF-SHA-256, Argon2id, Ed25519; обновления — с
+  GitHub без токена.
+
+**Безопасность**
+- **Подпись входа RSA-ключом из Vault — на `rsa` 0.10** с арифметикой
+  постоянного времени (атака Marvin, GHSA-c38w-74pg-36hr). Практический
+  риск был низким: подпись одна на вход и считается локально.
 
 ### [0.4.59] — 2026-12-19
 
