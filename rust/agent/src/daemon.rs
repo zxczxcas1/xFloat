@@ -10612,7 +10612,11 @@ impl Daemon {
                     let Some(old) = vault.records.iter().find(|r| r.name == name) else {
                         return json!({"ok": false, "error": format!("правка №{n}: записи нет")});
                     };
-                    let mut r = old.clone();
+                    let prev = ops.iter().position(|o| matches!(o, Op::Edit { old_name, .. } if *old_name == name));
+                    let mut r = match prev.map(|i| &ops[i]) {
+                        Some(Op::Edit { rec, .. }) => rec.clone(),
+                        _ => old.clone(),
+                    };
                     let mut what = Vec::new();
                     let field = |k: &str| c.get(k).and_then(Value::as_str).map(|x| x.trim().to_string());
                     if let Some(v) = field("name").filter(|v| *v != r.name) {
@@ -10679,7 +10683,11 @@ impl Daemon {
                     }
                     lines.push(format!("«{name}»: {}", what.join("; ")));
                     diff.push(json!({"record": name, "changes": what}));
-                    ops.push(Op::Edit { old_name: name, rec: r, secret: None, totp: None, cred_secrets: vec![] });
+                    let op = Op::Edit { old_name: name, rec: r, secret: None, totp: None, cred_secrets: vec![] };
+                    match prev {
+                        Some(i) => ops[i] = op,
+                        None => ops.push(op),
+                    }
                 }
                 if ops.is_empty() {
                     return json!({"ok": true, "applied": 0, "diff": diff});

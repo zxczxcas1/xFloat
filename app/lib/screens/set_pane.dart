@@ -976,6 +976,10 @@ class _SetPaneState extends State<SetPane> {
   static String _clientTitle(String key, String label) {
     if (key.startsWith('team:')) return tr('tr_team_row');
     if (label.startsWith('agent-')) return tr('cl_agent');
+    // Помощник (мост браузера и сервер ИИ) подписан своим именем
+    // com.code-nox.xfloat.agent — это не окно, и называть его окном
+    // значило путать человека, кого он впускает.
+    if (label.contains('xfloat.agent')) return tr('cl_helper');
     if (label.contains('secretsYubikey') || label.contains('xfloat')) {
       return tr('cl_app');
     }

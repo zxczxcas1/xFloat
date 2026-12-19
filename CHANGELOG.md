@@ -5,6 +5,18 @@
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Only the latest releases are listed here.
 
+## [0.4.62] — 2026-12-19
+
+### Fixed
+- **AI edits:** several edits of one record in one batch kept only the
+  last one, while the answer said all were saved. Now each applies on top
+  of the previous one.
+- **Firefox:** when the extension works but has not reported its version
+  (an old one reports it only when its icon is opened), Browsers and
+  Readiness still offer the signed extension bundled with xFloat.
+- **Trusted programs:** the xFloat helper (browser bridge and AI) is named
+  "helper: browser extension and AI" instead of "the app itself".
+
 ## [0.4.61] — 2026-12-19
 
 ### Added
@@ -127,6 +139,18 @@ Only the latest releases are listed here.
 - Linux: the tray icon on GNOME, COSMIC and Unity.
 
 ## По-русски
+
+### [0.4.62] — 2026-12-19
+
+**Исправлено**
+- **Правки ИИ:** несколько правок одной записи в одной пачке сохраняли
+  только последнюю, хотя ответ говорил «записано все». Теперь каждая
+  ложится поверх предыдущей.
+- **Firefox:** если расширение работает, но не назвало свою версию,
+  «Браузеры» и «Готовность» всё равно предлагают подписанное расширение
+  из xFloat.
+- **Доверенные программы:** помощник xFloat назван «помощник: расширение
+  браузера и ИИ», а не «само приложение».
 
 ### [0.4.61] — 2026-12-19
 

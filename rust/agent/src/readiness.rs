@@ -243,13 +243,16 @@ fn bundled_ext_version(dir: &str) -> Option<String> {
 /// `Some((стоит, есть))`. Firefox сравниваем с подписанным файлом — только
 /// его он и поставит; остальные — с папкой, из которой грузят распакованное.
 fn ext_outdated(firefox: bool, said: Option<&str>, ext_dir: Option<&str>) -> Option<(String, String)> {
-    let said = said?;
     let have = if firefox {
         xpi_version(&signed_xpi()?)?
     } else {
         bundled_ext_version(ext_dir?)?
     };
-    crate::browser::ver_older(said, &have).then(|| (said.to_string(), have))
+    match said {
+        Some(said) => crate::browser::ver_older(said, &have).then(|| (said.to_string(), have)),
+        None if firefox => Some((String::new(), have)),
+        None => None,
+    }
 }
 
 fn extension_dir() -> Option<String> {
@@ -898,8 +901,13 @@ fn rest_of_scan(
         let firefox = b.key == "firefox";
         let old = if talked { ext_outdated(firefox, b.ext_ver.as_deref(), ext.as_deref()) } else { None };
         let (state, detail) = if let Some((had, have)) = &old {
-            (State::Todo, crate::f2!("стоит расширение {had}, в xFloat уже {have} — обновите",
-                "extension {had} is installed, xFloat already has {have} — update it"))
+            (State::Todo, if had.is_empty() {
+                crate::f2!("работает, но версию не назвало — поставьте {have} из xFloat",
+                    "works, but did not report its version — install {have} from xFloat")
+            } else {
+                crate::f2!("стоит расширение {had}, в xFloat уже {have} — обновите",
+                    "extension {had} is installed, xFloat already has {have} — update it")
+            })
         } else if !b.bridge {
             (State::Todo, crate::daemon::t2("не подключён к xFloat", "not connected to xFloat").to_string())
         } else if talked {

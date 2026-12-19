@@ -97,6 +97,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.62" date="2026-12-19">
+      <description>
+        <p>Several AI edits of one record in one batch are all saved; Firefox gets the signed extension offer even when its version is unknown; the xFloat helper is named properly in trusted programs.</p>
+      </description>
+    </release>
     <release version="0.4.61" date="2026-12-19">
       <description>
         <p>Token health check (Cloudflare, GitHub, Forgejo, Telegram bots) with a green or red icon; expiry and usage for every token in the record; the "Other" login type; Settings → Browsers and an extension update offer in Readiness.</p>

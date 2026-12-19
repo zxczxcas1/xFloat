@@ -1337,6 +1337,7 @@ const Map<String, (String, String)> _d = {
   'cl_app': ('xFloat — само приложение', 'xFloat — the app itself'),
   'cl_agent': ('xFloat — служебная программа', 'xFloat — the helper program'),
   'cl_bridge': ('xFloat — связь с браузером', 'xFloat — the browser bridge'),
+  'cl_helper': ('xFloat — помощник: расширение браузера и ИИ', 'xFloat — helper: browser extension and AI'),
   'cl_unknown': ('Незнакомая программа', 'A program we do not know'),
   'cl_unknown_s': ('мы её не узнаём — впускайте, только если понимаете, что это',
       'we do not recognise it — let it in only if you know what it is'),
