@@ -190,9 +190,9 @@ fn take_str<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
 /// Закрытый ключ RSA для крейта rsa. Сами, а не `TryFrom` из ssh-key:
 /// в 0.6.7 он собирает ключ из множителей (p, p) вместо (p, q), и
 /// подпись RSA там не работает вовсе.
-fn rsa_key(kp: &ssh_key::private::RsaKeypair) -> Option<rsa::RsaPrivateKey> {
-    let n = |m: &ssh_key::Mpint| m.as_positive_bytes().map(rsa::BigUint::from_bytes_be);
-    let k = rsa::RsaPrivateKey::from_components(
+fn rsa_key(kp: &ssh_key::private::RsaKeypair) -> Option<rsa::PrivateKey> {
+    let n = |m: &ssh_key::Mpint| m.as_positive_bytes().map(rsa::BoxedUint::from_be_slice_vartime);
+    let k = rsa::PrivateKey::from_components(
         n(&kp.public.n)?, n(&kp.public.e)?, n(&kp.private.d)?,
         vec![n(&kp.private.p)?, n(&kp.private.q)?],
     ).ok()?;
@@ -209,9 +209,9 @@ fn sign_blob(key: &PrivateKey, data: &[u8], flags: u32) -> Option<Vec<u8>> {
             use rsa::signature::{SignatureEncoding, Signer as _};
             let k = rsa_key(kp)?;
             let (hash, raw) = if flags & RSA_SHA2_512 != 0 {
-                (HashAlg::Sha512, rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(k).try_sign(data).ok()?.to_vec())
+                (HashAlg::Sha512, rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha512>::new(k).try_sign(data).ok()?.to_vec())
             } else if flags & RSA_SHA2_256 != 0 {
-                (HashAlg::Sha256, rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(k).try_sign(data).ok()?.to_vec())
+                (HashAlg::Sha256, rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(k).try_sign(data).ok()?.to_vec())
             } else {
                 return None;
             };

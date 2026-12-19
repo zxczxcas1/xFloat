@@ -458,11 +458,12 @@ flowchart LR
   downgrades), and the checksum and size of the downloaded file. On Linux
   the install helper checks the same again, already as root, on its own copy
   of the file.
-- **Update token.** The release repository is private. To read it, a shared
-  **read-only** token for releases is put into the package at build time
-  (file `update-token`, CI secret `UPDATE_TOKEN`). If it is missing, the
-  service takes the token from the Vault record `update-bot`
-  (`update.rs`).
+- **Where updates come from.** Public releases on GitHub
+  (`github.com/zxczxcas1/xFloat`), read without any token: the service
+  never sends a token to GitHub (`update.rs`). A private release server
+  can be used instead; then a **read-only** token is put into the package
+  at build time (file `update-token`) or taken from the Vault record
+  `update-bot`.
 - The site xfloat.code-nox.com serves only signed releases for download.
 
 ## Who can talk to the service
