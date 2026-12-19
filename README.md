@@ -30,6 +30,10 @@ Website and downloads: **[xfloat.code-nox.com](https://xfloat.code-nox.com)**.
 - **Password health check:** weak, reused, leaked (checked privately
   against known breaches) and long-unchanged passwords, with change-by
   dates and reminders.
+- **API tokens checked for life.** Cloudflare, GitHub, Forgejo and
+  Telegram tokens are checked once a day: green icon — works, red — dead;
+  a dead one also shows in the tray and in «Readiness». Each token keeps
+  its expiry date and a «Where used» note.
 - **Passwords change in one click** on Linux, PostgreSQL, Forgejo, Proxmox
   and Windows — the new one is checked before the old one is dropped.
 - **«Check access»** shows which server passwords and keys still let you in.
@@ -79,6 +83,8 @@ Click a screenshot to open the gallery with arrows · all files: [docs/img/scree
   time.
 - **Fills passwords in the browser** — an extension for Chrome, Chromium,
   Edge, Brave and Firefox. The PIN never goes into the browser.
+  «Settings → Browsers» shows which browsers are connected and offers an
+  update when the extension is out of date.
 - **Copies to the clipboard** — the clipboard clears itself after 25
   seconds.
 - **Signs you in to servers over SSH** — its own ssh-agent; the key lives
@@ -229,7 +235,7 @@ Updates install themselves while the vault is locked — signed ones only.
    management key.
 2. Write down the **24-word recovery code** on paper. Without it and
    without a second key, losing the key means losing all records.
-3. Browser extension: "Settings → Readiness" shows a button for your
+3. Browser extension: "Settings → Browsers" shows a button for your
    browser.
 
 Step by step, with sync, Telegram and the extension —

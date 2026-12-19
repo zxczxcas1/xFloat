@@ -380,8 +380,9 @@ there (a build from source), the service takes it from the Vault record
 
 ## 10. Browser extension
 
-First the bridge: **"Settings" → "Readiness"** → the item about the
-browser extension — its buttons install the bridge, open the browser and
+Everything about browsers is on the **"Settings" → "Browsers"** page
+(the same items also show in "Readiness"). First the bridge: the item
+about the browser extension — its buttons install the bridge, open the browser and
 show the folder. (`agent install-browser`)
 
 **Firefox — installed for good, from a signed file.**
@@ -390,10 +391,12 @@ The extension is signed on AMO in "On your own" mode: Mozilla signed the
 file but did not publish it in the public catalog — for a private secrets
 manager this is the only fitting way.
 
-The simplest way is from the app: **"Settings" → "Readiness"** → the item
+The simplest way is from the app: **"Settings" → "Browsers"** → the item
 about the extension → "Install the extension". The button opens
 the signed file in the browser itself, and you only need to press
-**"Add"**. The extension is installed for good and survives a restart.
+**"Add"**. The extension is installed for good and survives a restart. When xFloat
+brings a newer extension, an "Update the extension" button appears in the
+same place.
 
 By hand, if you prefer: `about:addons` → gear icon → **"Install Add-on
 From File…"** → the `.xpi` file from the extension folder. Where it is:
