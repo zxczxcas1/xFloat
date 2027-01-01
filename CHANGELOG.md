@@ -5,6 +5,12 @@
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Only the latest releases are listed here.
 
+## [0.4.66] — 2027-01-01
+
+### Changed
+- **Firefox extension 0.4.8**, signed by Mozilla. It works the same as
+  0.4.7; only comments in its code changed.
+
 ## [0.4.65] — 2027-01-01
 
 ### Added
@@ -201,6 +207,12 @@ Only the latest releases are listed here.
 - Linux: the tray icon on GNOME, COSMIC and Unity.
 
 ## По-русски
+
+### [0.4.66] — 2027-01-01
+
+**Изменено**
+- **Расширение Firefox 0.4.8**, подписано Mozilla. Работает как 0.4.7,
+  изменились только комментарии в коде.
 
 ### [0.4.65] — 2027-01-01
 

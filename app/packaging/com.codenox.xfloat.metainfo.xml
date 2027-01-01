@@ -97,6 +97,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.66" date="2027-01-01">
+      <description>
+        <p>The bundled Firefox extension is 0.4.8, signed by Mozilla; it works the same as 0.4.7.</p>
+      </description>
+    </release>
     <release version="0.4.65" date="2027-01-01">
       <description>
         <p>One grant covers every chat of the Claude app on the Mac; mail, Google and Telegram can be allowed without a question each time; access granted from a plain ssh request works at once.</p>
