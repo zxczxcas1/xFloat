@@ -38,10 +38,11 @@ class _M extends AppModel {
       List<String> values = const [], required bool reveal, bool edit = false,
       bool once = false, String who = '', int? req,
       List<String> tg = const [], List<String> mail = const [],
-      List<String> google = const []}) async {
+      List<String> google = const [], bool auto = false}) async {
     asked.add({
       'minutes': minutes, 'kind': kind, 'values': values, 'reveal': reveal, 'edit': edit,
       'once': once, 'who': who, 'req': req, 'tg': tg, 'mail': mail, 'google': google,
+      'auto': auto,
     });
     return {'ok': true};
   }
@@ -167,6 +168,8 @@ void main() {
     await tester.tap(find.text(tr('ai_mcp_p_full')));
     await tester.pump(const Duration(milliseconds: 200));
     await shot(tester, 'grant-new-narrow-full');
+    expect(tester.takeException(), isNull);
+    expect(tester.getRect(find.text(tr('ai_mcp_grant'))).bottom, lessThanOrEqualTo(620));
     await tester.tap(find.text(tr('ai_mcp_grant')));
     await close(tester);
     expect(done, [true]);
@@ -180,6 +183,7 @@ void main() {
     expect(a['tg'], ['*']);
     expect(a['mail'], ['*']);
     expect(a['google'], ['*']);
+    expect(a['auto'], isFalse, reason: 'без вопроса — только по галочке');
     // Доступ уходит тому, кто спросил, и ровно по тому запросу.
     expect(a['who'], 'Claude Code · site');
     expect(a['req'], 7);
@@ -211,6 +215,26 @@ void main() {
     expect(done, [true]);
     expect(m.asked.single['reveal'], isTrue);
     expect(m.asked.single['minutes'], 0);
+  });
+
+  testWidgets('«Без вопроса»: галочка уходит службе и запоминается', (tester) async {
+    final s = AppSettings()..grantPreset = 'full'..grantAuto = true;
+    liveSettings = s;
+    final (m, _) = await open(tester, const Size(380, 620));
+    await shot(tester, 'grant-new-narrow-auto');
+    expect(find.text(tr('ai_mcp_auto')), findsOneWidget);
+    await tester.tap(find.text(tr('ai_mcp_grant')));
+    await close(tester);
+    expect(m.asked.single['auto'], isTrue);
+    // «Только пользоваться» связь не открывает: галочки нет, и она не уходит.
+    final (m2, _) = await open(tester, const Size(380, 620));
+    await tester.tap(find.text(tr('ai_mcp_p_use')));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text(tr('ai_mcp_auto')), findsNothing);
+    Navigator.of(tester.element(find.text(tr('ai_mcp_grant')))).pop(false);
+    await close(tester);
+    liveSettings = null;
+    expect(m2.asked, isEmpty);
   });
 
   testWidgets('Enter выдаёт то, что отмечено', (tester) async {

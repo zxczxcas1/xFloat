@@ -35,7 +35,7 @@ impl crate::google_api::Host for GoogleHost<'_> {
         ai_gate(agent, "google", item)
     }
     fn confirm(&self, agent: &str, text: &str) -> bool {
-        ai_confirm(agent, text, 120)
+        ai_confirm_service(agent, text)
     }
     fn audit(&self, ev: &str, target: &str, ok: bool, detail: &str) {
         crate::audit::log_detail(ev, target, &self.client, ok, detail);

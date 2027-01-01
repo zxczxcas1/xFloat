@@ -206,7 +206,7 @@ Name: xfloat
 Version: $VER
 Release: 1
 Summary: xFloat — аппаратный менеджер секретов на YubiKey
-License: Proprietary
+License: AGPL-3.0-only
 URL: https://xfloat.code-nox.com
 BuildArch: x86_64
 Requires: gtk3, libayatana-appindicator3, pcsc-lite, ccid$TD_RPM

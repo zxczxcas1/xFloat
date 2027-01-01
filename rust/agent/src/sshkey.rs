@@ -480,7 +480,8 @@ mod tests {
     }
 
     /// Промежуточный без ключа — ProxyJump; с ключом — свой ssh со своим
-    /// агентом; служба — всегда свой ssh без вопросов.
+    /// агентом; служба — всегда свой ssh без вопросов. На Windows нет `sh`.
+    #[cfg(unix)]
     #[test]
     fn promezhutochnyy_hop() {
         let h = Hop { host: "10.0.0.1".into(), port: 2222, user: "jump".into() };

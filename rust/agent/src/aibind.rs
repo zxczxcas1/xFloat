@@ -36,11 +36,34 @@ pub struct McpPeer {
     pub signer: String,
 }
 
+/// Конец `signer` у приложения Claude (codesign::AGENT_APPS).
+const DESKTOP: &str = "/com.anthropic.claudefordesktop";
+
+/// Подпись приложения Claude (а не Claude Code)?
+pub fn is_app(signer: &str) -> bool {
+    signer.ends_with(DESKTOP)
+}
+
+/// Процесс, которого не бывает: доступ выдан приложению или Claude Code
+/// целиком, процесс MCP ещё не приходил (просьба пришла через обычный ssh).
+pub const NO_PROC: ProcId = ProcId { pid: -1, start: 1 };
+
 impl McpPeer {
+    /// Клиент — приложение Claude: доступ общий на все его чаты.
+    pub fn app(&self) -> bool {
+        self.root.is_some() && is_app(&self.signer)
+    }
+
+    /// Папка чата — для журнала, когда доступ общий. У процессов самого
+    /// приложения папки нет (`/`).
+    pub fn chat(&self) -> &str {
+        self.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+    }
+
     /// Имя агента для человека: «Claude Code · Project». Папка — из ядра,
     /// а не со слов процесса.
     pub fn who(&self) -> String {
-        let dir = self.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let dir = self.chat();
         let client = if self.client.is_empty() { crate::daemon::t2("ИИ-агент", "AI agent") } else { self.client.as_str() };
         let name = if dir.is_empty() { client.to_string() } else { format!("{client} · {dir}") };
         name.chars().take(80).collect()
@@ -85,18 +108,30 @@ pub enum Bind {
 ///   имени или по просьбе, пришедшей через ssh-agent);
 /// * `grant_who` — имя доступа;
 /// * `me` — процесс текущего запроса;
-/// * `holder_alive` — жив ли ещё процесс, которому доступ выдан.
-pub fn judge(bound: Option<&McpPeer>, grant_who: &str, me: &McpPeer, holder_alive: bool) -> Bind {
+/// * `holder_alive` — жив ли ещё процесс, которому доступ выдан;
+/// * `root_alive` — живо ли приложение над ним (`McpPeer::root`).
+pub fn judge(bound: Option<&McpPeer>, grant_who: &str, me: &McpPeer, holder_alive: bool, root_alive: bool) -> Bind {
     if let Some(b) = bound {
         if b.proc == me.proc {
             return Bind::Holder;
+        }
+        // Приложение Claude — один агент, как бы ни назвался его процесс.
+        if b.app() && me.app() && b.signer == me.signer {
+            return if b.root == me.root {
+                if holder_alive { Bind::Sibling } else { Bind::Resume }
+            } else if root_alive {
+                // Запущен второй экземпляр приложения, а первый работает.
+                Bind::Stranger
+            } else {
+                Bind::Resume
+            };
         }
     }
     if grant_who != me.who() {
         return Bind::Stranger;
     }
     let Some(b) = bound else {
-        return Bind::Reconnect;
+        return if me.signer.is_empty() { Bind::Reconnect } else { Bind::Resume };
     };
     if b.cwd != me.cwd {
         return Bind::Stranger;
@@ -150,22 +185,64 @@ mod tests {
         let who = holder.who();
         // Приложение перезапущено: всё дерево новое, подпись та же.
         let again = signed(30, 29, 20, APP);
-        assert_eq!(judge(Some(&holder), &who, &again, false), Bind::Resume);
+        assert_eq!(judge(Some(&holder), &who, &again, false, false), Bind::Resume);
         // Прежнее приложение ЖИВО, а это — другой экземпляр: чужой.
-        assert_eq!(judge(Some(&holder), &who, &again, true), Bind::Stranger);
+        assert_eq!(judge(Some(&holder), &who, &again, true, true), Bind::Stranger);
         for s in ["", "T/com.anthropic.claude-code"] {
-            assert_eq!(judge(Some(&holder), &who, &signed(30, 29, 20, s), false), Bind::Reconnect, "{s}");
+            assert_eq!(judge(Some(&holder), &who, &signed(30, 29, 20, s), false, false), Bind::Reconnect, "{s}");
         }
         // У прежнего подпись не проверена — пустое с пустым не совпадает.
         let bare = signed(10, 5, 2, "");
-        assert_eq!(judge(Some(&bare), &who, &signed(30, 29, 20, ""), false), Bind::Reconnect);
-        // Папка или имя другие — подпись не помогает.
+        assert_eq!(judge(Some(&bare), &who, &signed(30, 29, 20, ""), false, false), Bind::Reconnect);
+        // Имя и папка приложению не важны: оно — один агент.
         let mut other = again.clone();
-        other.cwd = "/tmp".into();
-        assert_eq!(judge(Some(&holder), &who, &other, false), Bind::Stranger);
-        let mut named = again.clone();
-        named.client = "Codex".into();
-        assert_eq!(judge(Some(&holder), &who, &named, false), Bind::Stranger);
+        other.cwd = "/p/Project".into();
+        other.client = "Claude Code".into();
+        assert_eq!(judge(Some(&holder), &who, &other, false, false), Bind::Resume);
+        // Claude Code в терминале — не приложение: имя и папка важны.
+        const CODE: &str = "T/com.anthropic.claude-code";
+        let term = signed(10, 5, 2, CODE);
+        let mut next = signed(30, 29, 20, CODE);
+        assert_eq!(judge(Some(&term), &term.who(), &next, false, false), Bind::Resume);
+        next.cwd = "/tmp".into();
+        assert_eq!(judge(Some(&term), &term.who(), &next, false, false), Bind::Stranger);
+    }
+
+    #[test]
+    fn prilozhenie_claude_odin_agent() {
+        const APP: &str = "T/com.anthropic.claudefordesktop";
+        let holder = signed(10, 5, 2, APP);
+        let mut chat = signed(40, 39, 2, APP);
+        chat.cwd = "/p/OpsPortal".into();
+        chat.client = "Claude Code".into();
+        // Имя доступа — любое: чат того же живого приложения.
+        assert_eq!(judge(Some(&holder), "x", &chat, true, true), Bind::Sibling);
+        // Чат, которому выдали, закрыт — доступ остаётся у приложения.
+        assert_eq!(judge(Some(&holder), "x", &chat, false, true), Bind::Resume);
+        // Второй экземпляр приложения при живом первом — чужой.
+        let mut second = chat.clone();
+        second.root = Some(ProcId { pid: 77, start: 7 });
+        assert_eq!(judge(Some(&holder), &second.who(), &second, false, true), Bind::Stranger);
+        // Назвался так же, но подписи нет (или это Claude Code из
+        // терминала) — чужой.
+        for s in ["", "T/com.anthropic.claude-code", "T/com.evil.claudefordesktop"] {
+            let mut fake = chat.clone();
+            fake.signer = s.into();
+            assert_eq!(judge(Some(&holder), "x", &fake, true, true), Bind::Stranger, "{s}");
+        }
+        // Просьба пришла через обычный ssh: процесса MCP ещё не было.
+        let asked = McpPeer { proc: NO_PROC, parent: None, ..holder.clone() };
+        assert_eq!(judge(Some(&asked), "x", &chat, false, true), Bind::Resume);
+    }
+
+    /// Доступ выдан по имени: подписанному Claude — сразу, прочим — вопрос.
+    #[test]
+    fn vydan_po_imeni() {
+        let me = signed(10, 5, 2, "T/com.anthropic.claude-code");
+        assert_eq!(judge(None, &me.who(), &me, false, false), Bind::Resume);
+        assert_eq!(judge(None, "другое имя", &me, false, false), Bind::Stranger);
+        let bare = signed(10, 5, 2, "");
+        assert_eq!(judge(None, &bare.who(), &bare, false, false), Bind::Reconnect);
     }
 
     #[test]
@@ -173,9 +250,9 @@ mod tests {
         const APP: &str = "T/com.anthropic.claudefordesktop";
         let holder = signed(10, 5, 2, APP);
         // Своя обёртка, то же живое приложение.
-        assert_eq!(judge(Some(&holder), &holder.who(), &signed(11, 6, 2, APP), true), Bind::Sibling);
+        assert_eq!(judge(Some(&holder), &holder.who(), &signed(11, 6, 2, APP), true, true), Bind::Sibling);
         // Без проверенной подписи — чужой, пока первый жив.
-        assert_eq!(judge(Some(&holder), &holder.who(), &signed(11, 6, 2, ""), true), Bind::Stranger);
+        assert_eq!(judge(Some(&holder), &holder.who(), &signed(11, 6, 2, ""), true, true), Bind::Stranger);
     }
 
     #[test]
@@ -204,11 +281,11 @@ mod tests {
         let holder = peer(10, 100, 5, "/p/Project", "Claude Code");
         // exec в новую версию: номер и время запуска те же.
         let after_exec = holder.clone();
-        assert_eq!(judge(Some(&holder), &holder.who(), &after_exec, true), Bind::Holder);
+        assert_eq!(judge(Some(&holder), &holder.who(), &after_exec, true, true), Bind::Holder);
         // Даже если имя клиента в новом процессе иное — процесс тот же.
         let mut renamed = holder.clone();
         renamed.client = "Другое".into();
-        assert_eq!(judge(Some(&holder), &holder.who(), &renamed, true), Bind::Holder);
+        assert_eq!(judge(Some(&holder), &holder.who(), &renamed, true, true), Bind::Holder);
     }
 
     #[test]
@@ -217,16 +294,16 @@ mod tests {
         // Другой агент назвался тем же именем из той же папки, но
         // прежний процесс жив и клиент (родитель) другой.
         let thief = peer(20, 200, 6, "/p/Project", "Claude Code");
-        assert_eq!(judge(Some(&holder), &holder.who(), &thief, true), Bind::Stranger);
+        assert_eq!(judge(Some(&holder), &holder.who(), &thief, true, true), Bind::Stranger);
         // Другая папка с тем же последним именем — чужой даже при мёртвом.
         let other_dir = peer(20, 200, 5, "/tmp/Project", "Claude Code");
-        assert_eq!(judge(Some(&holder), &holder.who(), &other_dir, false), Bind::Stranger);
+        assert_eq!(judge(Some(&holder), &holder.who(), &other_dir, false, false), Bind::Stranger);
         // Другое имя — чужой.
         let codex = peer(20, 200, 5, "/p/Project", "Codex");
-        assert_eq!(judge(Some(&holder), &holder.who(), &codex, false), Bind::Stranger);
+        assert_eq!(judge(Some(&holder), &holder.who(), &codex, false, false), Bind::Stranger);
         // Номер тот же, а время запуска другое — это НОВЫЙ процесс.
         let reused = peer(10, 999, 6, "/p/Project", "Claude Code");
-        assert_eq!(judge(Some(&holder), &holder.who(), &reused, true), Bind::Stranger);
+        assert_eq!(judge(Some(&holder), &holder.who(), &reused, true, true), Bind::Stranger);
     }
 
     #[test]
@@ -235,13 +312,13 @@ mod tests {
         // Клиент перезапустил сервер MCP: тот же родитель — тот же чат,
         // доступ переходит молча.
         let restarted = peer(11, 150, 5, "/p/Project", "Claude Code");
-        assert_eq!(judge(Some(&holder), &holder.who(), &restarted, true), Bind::Resume);
+        assert_eq!(judge(Some(&holder), &holder.who(), &restarted, true, true), Bind::Resume);
         // Claude Code перезапущен целиком: родитель новый, прежний процесс умер.
         let new_session = peer(30, 300, 9, "/p/Project", "Claude Code");
-        assert_eq!(judge(Some(&holder), &holder.who(), &new_session, false), Bind::Reconnect);
+        assert_eq!(judge(Some(&holder), &holder.who(), &new_session, false, false), Bind::Reconnect);
         // Доступ выдан без процесса (по имени) — тоже только с «да».
-        assert_eq!(judge(None, &holder.who(), &new_session, false), Bind::Reconnect);
-        assert_eq!(judge(None, "Codex · x", &new_session, false), Bind::Stranger);
+        assert_eq!(judge(None, &holder.who(), &new_session, false, false), Bind::Reconnect);
+        assert_eq!(judge(None, "Codex · x", &new_session, false, false), Bind::Stranger);
     }
 
     #[test]
@@ -252,22 +329,22 @@ mod tests {
         // номер чата тот же — молча.
         let mut again = peer(30, 300, 9, "/p/Project", "Claude Code");
         again.session = "local_abc".into();
-        assert_eq!(judge(Some(&holder), &holder.who(), &again, false), Bind::Resume);
+        assert_eq!(judge(Some(&holder), &holder.who(), &again, false, false), Bind::Resume);
         // Номер чата тот же, но прежний процесс ЖИВ и клиент другой —
         // это второй процесс, не переподключение.
-        assert_eq!(judge(Some(&holder), &holder.who(), &again, true), Bind::Stranger);
+        assert_eq!(judge(Some(&holder), &holder.who(), &again, true, true), Bind::Stranger);
         let mut other = again.clone();
         other.session = "local_xyz".into();
-        assert_eq!(judge(Some(&holder), &holder.who(), &other, false), Bind::Reconnect);
+        assert_eq!(judge(Some(&holder), &holder.who(), &other, false, false), Bind::Reconnect);
         // Номера чата нет ни там, ни там — тоже с «да».
         let mut bare = again.clone();
         bare.session.clear();
         let mut h2 = holder.clone();
         h2.session.clear();
-        assert_eq!(judge(Some(&h2), &h2.who(), &bare, false), Bind::Reconnect);
+        assert_eq!(judge(Some(&h2), &h2.who(), &bare, false, false), Bind::Reconnect);
         // Другая папка — чужой даже с тем же номером чата.
         let mut elsewhere = peer(31, 301, 9, "/tmp/Project", "Claude Code");
         elsewhere.session = "local_abc".into();
-        assert_eq!(judge(Some(&holder), &holder.who(), &elsewhere, false), Bind::Stranger);
+        assert_eq!(judge(Some(&holder), &holder.who(), &elsewhere, false, false), Bind::Stranger);
     }
 }

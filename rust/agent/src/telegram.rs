@@ -43,7 +43,27 @@ pub fn save(cfg: &Config) -> Result<()> {
 /// Токен бота живёт здесь, пока Vault разблокирован. Замок стирает.
 static TOKEN: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
 
+/// Номер бота уведомлений — начало его токена, не секрет. Помним и после
+/// замка: агенты работают и на запертом Vault.
+static BOT_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn bot_id_of(token: &str) -> i64 {
+    token.trim().split(':').next().and_then(|x| x.parse().ok()).unwrap_or(0)
+}
+
+pub(crate) fn is_notify_chat(id: i64) -> bool {
+    let bot = BOT_ID.load(std::sync::atomic::Ordering::Relaxed);
+    notify_chat(id, bot, load().and_then(|c| c.chat_id.trim().parse().ok()).unwrap_or(0))
+}
+
+fn notify_chat(id: i64, bot: i64, chat: i64) -> bool {
+    (bot != 0 && id == bot) || (chat < 0 && id == chat)
+}
+
 pub fn set_token(t: Option<String>) {
+    if let Some(id) = t.as_deref().map(bot_id_of).filter(|id| *id != 0) {
+        BOT_ID.store(id, std::sync::atomic::Ordering::Relaxed);
+    }
     *TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = t.map(Zeroizing::new);
 }
 
@@ -1330,6 +1350,17 @@ mod tests {
     /// Разъехаться им нельзя молча: нажатие ушло бы в общую раздачу,
     /// подписчиков у неё нет, и человек получил бы «уже не актуально» на
     /// кнопку, которую служба сама и нарисовала час назад.
+    /// Чат с ботом уведомлений агентам закрыт: там подтверждают выдачи.
+    #[test]
+    fn chat_podtverzhdeniy_zakryt() {
+        assert_eq!(super::bot_id_of(" 123456:пример"), 123456);
+        assert_eq!(super::bot_id_of("мусор"), 0);
+        assert!(super::notify_chat(123456, 123456, 42));
+        assert!(super::notify_chat(-100500, 123456, -100500), "группа подтверждений");
+        assert!(!super::notify_chat(42, 123456, 42), "«Избранное» владельца — не чат бота");
+        assert!(!super::notify_chat(0, 0, 0));
+    }
+
     #[test]
     fn snooze_button_reads_back() {
         let m: serde_json::Value =

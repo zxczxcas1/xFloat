@@ -2282,7 +2282,8 @@ fn status() -> Value {
     if r.get("ok") != Some(&Value::Bool(true)) {
         return fail(err_of(&r));
     }
-    let mut t = format!("Ты представлен владельцу как «{}»: доступ выдаётся тебе лично, действия пишутся в журнал под этим именем.\n", agent());
+    let mut t = format!("Ты представлен владельцу как «{}»: доступ выдаётся тебе лично, действия пишутся в журнал под этим именем.\n",
+        r["grant"]["who"].as_str().map(str::to_string).unwrap_or_else(agent));
     t.push_str(if r["locked"].as_bool() == Some(true) {
         "Vault заблокирован (выданный тебе доступ при этом действует).\n"
     } else {
@@ -2310,6 +2311,9 @@ fn status() -> Value {
                 if l.is_empty() { "закрыт".into() } else if l.contains(&"*") { "все".into() } else { l.join(", ") }
             };
             t.push_str(&format!(" Telegram: {}. Почта: {}. Google: {}.", words("tg"), words("mail"), words("google")));
+            if g["auto"].as_bool() == Some(true) {
+                t.push_str(" Почта, Google и Telegram — без вопроса: отправка, перенос и корзина выполняются сразу, владелец заранее их не видит.");
+            }
             t.push_str(&mailboxes_words(g));
         }
         _ => t.push_str(
@@ -4341,7 +4345,8 @@ Host key verification failed.";
         with_guide("xfloat_guide", &json!({}), &mut g, &fresh);
         let mut after = ok("z".into());
         with_guide("xfloat_search", &json!({}), &mut after, &fresh);
-        assert_eq!(after["content"].as_array().unwrap().len(), 1);
+        // На Windows вместе с первым ответом приходит ещё и её раздел.
+        assert_eq!(after["content"].as_array().unwrap().len(), if cfg!(windows) { 2 } else { 1 });
         // Просил одну тему — памятка ещё впереди, а тема второй раз не нужна.
         let one = AtomicU32::new(0);
         with_guide("xfloat_guide", &json!({"topic": "mail"}), &mut ok("m".into()), &one);

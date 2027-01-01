@@ -1638,8 +1638,11 @@ impl Policy<'_> {
         v
     }
 
-    /// Чат разрешён, если выдача называет его (через аккаунт) id или название.
     fn allows(&self, c: &Chat) -> Result<(), String> {
+        if crate::telegram::is_notify_chat(c.id) {
+            return Err(t2("чат с ботом уведомлений xFloat закрыт для агентов: в нём владелец подтверждает выдачи",
+                          "the chat with the xFloat notification bot is closed to agents: the owner confirms access there").into());
+        }
         let mut first = None;
         for it in self.items(c) {
             match (self.gate)(&it) {
@@ -1963,7 +1966,7 @@ fn backend(t: &Target, tok: crate::tg_bot::TokenFn) -> Result<Box<dyn Backend>, 
 
 fn with_policy(agent: &str, t: &Target, f: impl FnOnce(&Policy) -> Value) -> Value {
     let gate = |chat: &str| crate::daemon::ai_gate(agent, "tg", chat);
-    let confirm = |text: &str| crate::daemon::ai_confirm(agent, text, 120);
+    let confirm = |text: &str| crate::daemon::ai_confirm_service(agent, text);
     let who = format!("ai:{agent}");
     let log = |ev: &str, target: &str, ok: bool, detail: &str| crate::audit::log_detail(ev, target, &who, ok, detail);
     let bare = matches!(t, Target::User(id) if Some(id.as_str()) == default_id().as_deref());

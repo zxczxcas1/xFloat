@@ -118,9 +118,9 @@ WebExtensions i18n: `_locales/ru` и `_locales/en`, `default_locale: "en"`,
 
 | Случай | Что это | Автозаполнение |
 |---|---|---|
-| `panel.lab.example` = `panel.lab.example` | тот же вход | да |
+| `panel.example.net` = `panel.example.net` | тот же вход | да |
 | страница `mail.google.com`, запись `google.com` | тот же вход | да |
-| страница `lab.example`, запись `gate.lab.example` | родня по адресу | нет, только показ |
+| страница `example.net`, запись `gate.example.net` | родня по адресу | нет, только показ |
 | запись с односложным адресом (`kz`) | не растягиваем | нет |
 
 Списка публичных суффиксов (`co.uk`) расширение не носит: он весит больше

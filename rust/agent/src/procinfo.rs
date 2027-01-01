@@ -564,6 +564,7 @@ mod tests {
     }
 
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn svoy_protsess_viden() {
         let me = std::process::id() as i32;

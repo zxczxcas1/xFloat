@@ -16,6 +16,8 @@ APP="$SRC/app/build/macos/Build/Products/Release/xFloat.app"
 
 echo "── агент ──"
 cd "$SRC/rust"
+# Пути этой машины (имя пользователя, папки проектов) в сборку не едут.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$SRC=/src"
 cargo build --release --locked
 cargo test --release --locked 2>&1 | grep -E "test result" || true
 
@@ -89,6 +91,12 @@ if security find-identity -v -p codesigning | grep -q "\"$IDENT\""; then
 else
   SIGN="-"; RT=()
   echo "── подпись (ad-hoc: сертификата «$IDENT» нет) ──"
+fi
+# Отладочные записи окна тоже хранят пути сборочной машины.
+strip -S "$APP/Contents/MacOS/xFloat" 2>/dev/null
+# Путей сборочной машины в сборке быть не должно.
+if LC_ALL=C grep -rlaF "$HOME/" "$APP/Contents"; then
+  echo "в сборке остались пути этой машины (файлы выше)"; exit 1
 fi
 for f in "$APP/Contents/Frameworks/"*.dylib; do
   [ -f "$f" ] && codesign --force --sign "$SIGN" "${RT[@]}" "$f"

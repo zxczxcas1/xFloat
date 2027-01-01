@@ -1277,7 +1277,7 @@ class AppModel extends ChangeNotifier {
       List<String> values = const [], required bool reveal, bool edit = false,
       bool once = false, String who = '', int? req,
       List<String> tg = const [], List<String> mail = const [],
-      List<String> google = const []}) async {
+      List<String> google = const [], bool auto = false}) async {
     final r = await client.ask({
       'action': 'ai_grant', 'minutes': minutes,
       'scope': {'kind': kind, 'values': values}, 'reveal': reveal, 'edit': edit,
@@ -1286,6 +1286,8 @@ class AppModel extends ChangeNotifier {
       // Чаты Telegram, папки почты и службы Google: пусто — ресурс
       // агенту закрыт.
       'tg': tg, 'mail': mail, 'google': google,
+      // Почта, Google и Telegram — без вопроса на каждое действие.
+      'auto': auto,
     }, patience: const Duration(seconds: 120));
     if (r['ok'] == true) {
       aiGrant = r['ai'] as Map<String, dynamic>?;

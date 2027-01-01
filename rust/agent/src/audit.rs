@@ -223,6 +223,29 @@ fn fail_res(ev: &str, ok: bool, given: &str) -> &'static str {
     }
 }
 
+thread_local! {
+    /// Чат агента в текущем запросе. Доступ приложения Claude общий на все
+    /// чаты, и имя в журнале у них одно — из какого чата пришло действие,
+    /// говорит подробность.
+    static CHAT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub fn set_chat(chat: &str) {
+    CHAT.with(|c| *c.borrow_mut() = chat.to_string());
+}
+
+/// Подробность действия ИИ — с чатом, если он известен.
+fn with_chat(client: &str, detail: &str) -> String {
+    CHAT.with(|c| {
+        let c = c.borrow();
+        match (client.starts_with("ai:") && !c.is_empty(), detail.is_empty()) {
+            (false, _) => detail.to_string(),
+            (true, true) => crate::f2!("чат {}", "chat {}", *c),
+            (true, false) => crate::f2!("{} · чат {}", "{} · chat {}", detail, *c),
+        }
+    })
+}
+
 fn log_full(ev: &str, target: &str, client: &str, ok: bool, how: &str, detail: &str, res: &str) {
     let e = Entry {
         ts: std::time::SystemTime::now()
@@ -234,7 +257,7 @@ fn log_full(ev: &str, target: &str, client: &str, ok: bool, how: &str, detail: &
         client: client.to_string(),
         how: how.to_string(),
         ok,
-        detail: detail.to_string(),
+        detail: with_chat(client, detail),
         res: fail_res(ev, ok, res).to_string(),
     };
     if let Err(err) = append(&e) {
@@ -338,6 +361,16 @@ pub fn tail(n: usize) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_v_podrobnosti() {
+        super::set_chat("Project");
+        assert_eq!(super::with_chat("ai:Claude", "hostname"), "hostname · чат Project");
+        assert_eq!(super::with_chat("ai:Claude", ""), "чат Project");
+        assert_eq!(super::with_chat("com.code-nox.secretsYubikey", "x"), "x", "действие владельца — без чата");
+        super::set_chat("");
+        assert_eq!(super::with_chat("ai:Claude", "x"), "x");
+    }
 
     #[test]
     fn event_mapping_covers_secrets_not_noise() {

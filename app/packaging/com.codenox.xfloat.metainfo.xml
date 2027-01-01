@@ -97,6 +97,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.65" date="2027-01-01">
+      <description>
+        <p>One grant covers every chat of the Claude app on the Mac; mail, Google and Telegram can be allowed without a question each time; access granted from a plain ssh request works at once.</p>
+      </description>
+    </release>
     <release version="0.4.64" date="2027-01-01">
       <description>
         <p>AI agents use plain ssh on the servers you granted without a touch every time; one-click "Full access"; access survives a restart of Claude; agents read mail attachments and Telegram files; Secrets and Keys screens are compact lists.</p>

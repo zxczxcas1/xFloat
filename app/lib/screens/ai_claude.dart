@@ -134,7 +134,8 @@ String aiGrantSummary(Map<String, dynamic> g) {
       '${g['pass'] is Map && g['pass']['valid'] == true ? ' · ${tr('ai_mcp_pass_on')}' : ''}'
       '${g['reveal'] == true ? ' · ${tr('ai_mcp_reveal_on')}' : ''}'
       '${g['edit'] == true ? ' · ${tr('ai_mcp_edit_on')}' : ''}'
-      '${res('tg', 'acc_tg_all')}${res('mail', 'acc_mail_all')}${res('google', 'gg_all_acc')}';
+      '${res('tg', 'acc_tg_all')}${res('mail', 'acc_mail_all')}${res('google', 'gg_all_acc')}'
+      '${g['auto'] == true ? ' · ${tr('ai_mcp_auto_on')}' : ''}';
 }
 
 String _whoLine(String id) {
@@ -334,6 +335,7 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
   var reveal = false;
   var edit = false;
   var once = true;
+  var auto = liveSettings?.grantAuto ?? false;
   // Telegram и почта — отдельные ресурсы: пусто значит «закрыт».
   final tg = <String>{};
   final mail = <String>{};
@@ -346,6 +348,7 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
     reveal = now['reveal'] == true;
     edit = now['edit'] == true;
     once = now['crit'] == true;
+    auto = now['auto'] == true;
     tg.addAll([for (final x in (now['tg'] as List? ?? const [])) x.toString()]);
     mail.addAll([for (final x in (now['mail'] as List? ?? const [])) x.toString()]);
     google.addAll([for (final x in (now['google'] as List? ?? const [])) x.toString()]);
@@ -436,7 +439,7 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
           style: ui(t, 15, weight: 600)),
       if (peer != null) ...[
         const SizedBox(height: 4),
-        Text(tr('ai_mcp_peer')
+        Text(tr(peer['app'] == true ? 'ai_mcp_peer_app' : 'ai_mcp_peer')
                 .replaceAll('%c', '${peer['parent'] ?? ''}')
                 .replaceAll('%p', '${peer['pid'] ?? ''}')
                 .replaceAll('%d', '${peer['cwd'] ?? ''}'),
@@ -526,6 +529,12 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
               opt('custom', tr('ai_mcp_p_custom'), tr('ai_mcp_p_custom_sub')),
             ]),
           ),
+          // «Только пользоваться» связь не открывает — и спрашивать не о чем.
+          if (preset == 'full') ...[
+            const SizedBox(height: 8),
+            SetRow(tr('ai_mcp_auto'), tr('ai_mcp_auto_sub'),
+                trailing: Sw(auto, (x) => set(() => auto = x))),
+          ],
           const SizedBox(height: 10),
           Text(tr('ai_mcp_grant_how2'), style: ui(t, 11.5, color: t.ink3)),
           const SizedBox(height: 14),
@@ -587,6 +596,9 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
             if (x) ggF ??= _googleAccounts(model);
           }), ggF ?? (ggOn ? (ggF = _googleAccounts(model)) : null), google, 'gg_all_acc', 'gg_acc_all',
           'gg_res_none'),
+      if (tgOn || mailOn || ggOn)
+        SetRow(tr('ai_mcp_auto'), tr('ai_mcp_auto_sub'),
+            trailing: Sw(auto, (x) => set(() => auto = x))),
       ]))),
       const SizedBox(height: 14),
       buttons,
@@ -614,11 +626,13 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
       minutes: mins[m], kind: kind, values: values, reveal: reveal, edit: edit,
       once: once, who: who, req: reqId,
       tg: tgOn ? tg.toList() : const [], mail: mailOn ? mail.toList() : const [],
-      google: ggOn ? google.toList() : const []);
+      google: ggOn ? google.toList() : const [],
+      auto: auto && (tgOn || mailOn || ggOn));
   if (r['ok'] == true && simple) {
     final ls = liveSettings;
-    if (ls != null && ls.grantPreset != preset) {
+    if (ls != null && (ls.grantPreset != preset || (preset == 'full' && ls.grantAuto != auto))) {
       ls.grantPreset = preset;
+      if (preset == 'full') ls.grantAuto = auto;
       ls.save();
     }
   }

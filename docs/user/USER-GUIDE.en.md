@@ -97,7 +97,11 @@ tabs you do not need: "Settings" → "This computer" → "What to show".
 - On a mailbox: "Rules" to clean up mail, "Verify", "Edit". xFloat never
   deletes mail permanently — only to the mailbox trash.
 - Agents read only what is opened to them. A message or an email in your
-  name is sent only after you confirm it.
+  name is sent only after you confirm it — unless you turned on "Mail,
+  Google, Telegram without asking" when granting access. Then the agent
+  sends, moves and trashes by itself (nothing is deleted for good), and
+  the journal shows what went out. Sharing passwords with people,
+  deleting records and server keys always ask.
 - An agent's email can be formatted (tables, lists, links) and carry
   files. Before it is sent you see the recipients, the subject, the names
   and sizes of the attachments and the start of the text — what the
@@ -125,6 +129,11 @@ tabs you do not need: "Settings" → "This computer" → "What to show".
   "Grant…", "Allow" or "Decline". Granting needs PIN and touch: you choose
   which records are visible, for how long, and whether values may be shown.
 - **"Agents"** — who got what. **"Revoke"** closes access.
+- On a Mac the Claude app is one agent: grant access to one chat and all
+  its chats have it ("Claude · all chats"); "Revoke" closes it for all of
+  them too. Restarting Claude keeps the access, restarting or updating
+  xFloat resets it. The journal says which chat an action came from;
+  for commands on servers, see the login line.
 - **"Journal"** — what was given, to whom and when.
 - An agent uses a secret (signs in to a server, runs a command), but does
   not see the password itself unless you allowed showing it.

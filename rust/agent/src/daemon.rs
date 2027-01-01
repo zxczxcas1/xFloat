@@ -642,6 +642,7 @@ struct AiGrant {
     /// `<адрес>/drive`, `<адрес>/drive#share`, `<адрес>/docs`,
     /// `<адрес>/sheets`, `<адрес>/calendar`, `<адрес>/*`; `"*"` — все.
     google: Vec<String>,
+    auto: bool,
     /// Пропуск на время доступа (pass.rs): вход на серверы обычным ssh без
     /// касаний ключа. Только у доступа «одним касанием»; `None` — не выдан
     /// (в записях нет входов по SSH, ключа не коснулись под подпись).
@@ -791,6 +792,20 @@ pub(crate) fn ai_confirm(agent: &str, text: &str, timeout_secs: u64) -> bool {
     ai_confirm_answered(agent, text, timeout_secs) == Some(true)
 }
 
+pub(crate) fn ai_confirm_service(agent: &str, text: &str) -> bool {
+    let me = CUR_PROC.with(|c| c.get());
+    let now = Daemon::now_secs();
+    let auto = AI_GRANT.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .any(|g| holds(g, me) && g.who == agent && g.until > now && g.auto);
+    if !auto {
+        return ai_confirm(agent, text, 120);
+    }
+    let text: String = text.chars().take(600).collect();
+    crate::audit::log_detail("ai_confirm", "", &format!("ai:{agent}"), true,
+        &crate::f2!("без вопроса, разрешено при выдаче: {}", "without asking, allowed by the grant: {}", text));
+    true
+}
+
 /// То же, но отличает «нет» (`Some(false)`) от молчания (`None`).
 fn ai_confirm_answered(agent: &str, text: &str, timeout_secs: u64) -> Option<bool> {
     let text: String = text.chars().take(600).collect();
@@ -927,6 +942,7 @@ pub(crate) fn ai_note_ssh(client: &str, dest: &str, pid: i32) {
         .any(|g| g.who == who && g.until > now) {
         return;
     }
+    let peer = ssh_peer(pid);
     {
         let mut q = AI_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
         if q.as_ref().is_some_and(|a| now < a.at + 15 * 60) {
@@ -935,7 +951,7 @@ pub(crate) fn ai_note_ssh(client: &str, dest: &str, pid: i32) {
         *q = Some(AiAsk::new(who.to_string(),
             crate::f2!("ходит на сервера прямым ssh ({}) — каждый вход просит касания; выдайте доступ «одним касанием»",
                        "logs into servers with plain ssh ({}) — every login asks for a touch; grant access with \"one touch\"", dest),
-            now, None));
+            now, peer));
     }
 }
 
@@ -961,9 +977,38 @@ impl AiAsk {
     }
 }
 
+/// Имя доступа, выданного приложению Claude: он один на все чаты.
+fn app_grant_name() -> String {
+    t2("Claude · все чаты", "Claude · all chats").to_string()
+}
+
+/// Claude, из чьего терминала идёт `ssh` (процесс `pid`), — по проверенной
+/// подписи. Просьба о доступе из ssh запоминает его: без этого доступ
+/// выдавался «на имя» и не работал, пока агент не вызовет инструмент.
+fn ssh_peer(pid: i32) -> Option<crate::aibind::McpPeer> {
+    let (root, signer) = crate::codesign::agent_over(pid)?;
+    let f = crate::procinfo::facts(root)?;
+    if f.start == 0 {
+        return None;
+    }
+    let id = crate::aibind::ProcId { pid: root, start: f.start };
+    Some(crate::aibind::McpPeer {
+        proc: crate::aibind::NO_PROC,
+        parent: (!crate::aibind::is_app(&signer)).then_some(id),
+        parent_name: f.name,
+        cwd: f.cwd,
+        client: "Claude Code".into(),
+        session: String::new(),
+        root: Some(id),
+        signer,
+    })
+}
+
 /// Проверенное службой о процессе — для окна: папка, клиент, номер.
+/// `app` — доступ получат все чаты приложения Claude.
 fn peer_json(p: &crate::aibind::McpPeer) -> Value {
-    json!({"pid": p.proc.pid, "cwd": p.cwd, "client": p.client,
+    let pid = if p.proc == crate::aibind::NO_PROC { p.root.map_or(0, |r| r.pid) } else { p.proc.pid };
+    json!({"app": p.app(), "pid": pid, "cwd": p.cwd, "client": p.client,
            "parent": p.parent_name, "parent_pid": p.parent.map(|x| x.pid)})
 }
 
@@ -1149,8 +1194,8 @@ pub(crate) fn ai_session_of(pid: i32) -> Option<String> {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|g| g.until > now)
-        .filter_map(|g| Some((g.bound.as_ref()?.parent?, g.who.clone())))
-        .flat_map(|(parent, who)| session_roots(parent).into_iter().map(move |r| (r, who.clone())))
+        .filter_map(|g| Some((g.bound.clone()?, g.who.clone())))
+        .flat_map(|(b, who)| grant_roots(&b).into_iter().map(move |r| (r, who.clone())))
         .collect();
     if clients.is_empty() {
         return None;
@@ -1172,6 +1217,43 @@ fn session_roots(parent: crate::aibind::ProcId) -> Vec<crate::aibind::ProcId> {
     })
 }
 
+/// Чьи потомки — сессия этого доступа: клиент процесса MCP и проверенный
+/// по подписи клиент над ним. У приложения Claude второе — само приложение,
+/// то есть терминалы всех его чатов.
+fn grant_roots(b: &crate::aibind::McpPeer) -> Vec<crate::aibind::ProcId> {
+    let mut out = b.parent.map(session_roots).unwrap_or_default();
+    if let Some(r) = b.root.filter(|r| !out.contains(r)) {
+        out.push(r);
+    }
+    out
+}
+
+/// Приложение Claude перезапущено, а процессы MCP ещё не приходили: ssh из
+/// нового приложения получает его доступ сразу (правило то же, что в
+/// `aibind::judge`: прежнее приложение умерло, подпись та же).
+fn app_came_back(pid: i32) -> bool {
+    let now = Daemon::now_secs();
+    let orphan = |g: &AiGrant| g.until > now
+        && g.bound.as_ref().is_some_and(|b| b.app() && !b.root.is_some_and(proc_alive));
+    if !AI_GRANT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(orphan) {
+        return false;
+    }
+    let Some(me) = ssh_peer(pid).filter(|p| p.app()) else { return false };
+    let mut slot = AI_GRANT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = slot.iter_mut().filter(|g| orphan(g))
+        .find(|g| g.bound.as_ref().is_some_and(|b| b.signer == me.signer)) else { return false };
+    let was = g.bound.as_ref().and_then(|b| b.root).map_or(0, |r| r.pid);
+    let (who, root) = (g.who.clone(), me.root.map_or(0, |r| r.pid));
+    g.bound = Some(me);
+    g.also.clear();
+    drop(slot);
+    println!("доступ ИИ «{who}»: приложение Claude перезапущено (процесс {was} → {root}), доступ сохранён");
+    crate::audit::log_detail("ai_rebind", "", &who, true, &crate::f2!(
+        "приложение Claude перезапущено: процесс {} → {}",
+        "the Claude app was restarted: process {} → {}", was, root));
+    true
+}
+
 /// `look`: родитель процесса, время запуска родителя и имя самого процесса.
 fn session_roots_by(
     parent: crate::aibind::ProcId,
@@ -1187,6 +1269,10 @@ fn session_roots_by(
 }
 
 pub(crate) fn pass_for(pid: i32) -> Option<(std::sync::Arc<crate::pass::Pass>, String)> {
+    pass_held(pid).or_else(|| app_came_back(pid).then(|| pass_held(pid)).flatten())
+}
+
+fn pass_held(pid: i32) -> Option<(std::sync::Arc<crate::pass::Pass>, String)> {
     let now = Daemon::now_secs();
     let held: Vec<(crate::aibind::McpPeer, std::sync::Arc<crate::pass::Pass>, String)> = AI_GRANT
         .lock()
@@ -1202,7 +1288,7 @@ pub(crate) fn pass_for(pid: i32) -> Option<(std::sync::Arc<crate::pass::Pass>, S
     let mut owner = Vec::new();
     for (i, (b, _, _)) in held.iter().enumerate() {
         let mut roots = vec![b.proc];
-        roots.extend(b.parent.map(session_roots).unwrap_or_default());
+        roots.extend(grant_roots(b));
         for r in roots {
             ids.push(r);
             owner.push(i);
@@ -7563,7 +7649,10 @@ impl Daemon {
                 // Выдача и отзыв доступа ИИ: цель — агент, подробность —
                 // что именно выдано (реестр доступов читает это отсюда).
                 "ai_grant" | "ai_revoke" => {
-                    let agent = req.get("who").and_then(Value::as_str).unwrap_or("").trim();
+                    // Имя доступа — каким его записала служба (у приложения
+                    // Claude оно общее), иначе выдача и отзыв в журнале —
+                    // будто у разных агентов.
+                    let agent = resp.get("who").or_else(|| req.get("who")).and_then(Value::as_str).unwrap_or("").trim();
                     let mut detail = Self::grant_detail(&action, req);
                     if action == "ai_revoke" {
                         let n = resp.get("closed").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -7612,6 +7701,9 @@ impl Daemon {
         if !mail.is_empty() { parts.push(format!("{}: {}", t2("почта", "mail"), Self::list_words(&mail))); }
         let google = Self::grant_list(req, "google");
         if !google.is_empty() { parts.push(format!("Google: {}", Self::list_words(&google))); }
+        if flag("auto") && !(tg.is_empty() && mail.is_empty() && google.is_empty()) {
+            parts.push(t2("почта, Google и Telegram — без вопроса", "mail, Google and Telegram without asking").into());
+        }
         parts.join("; ").chars().take(400).collect()
     }
 
@@ -7636,6 +7728,7 @@ impl Daemon {
         }
         // Процесс MCP прошлого запроса этого соединения — не наш.
         CUR_PROC.with(|c| c.set(None));
+        crate::audit::set_chat("");
         // Согласие на ПОСЛЕДНЮЮ попытку PIN (card::guard) — только от окна
         // и только на этот запрос.
         crate::card::allow_last_try(
@@ -9954,20 +10047,34 @@ impl Daemon {
         }
         let verdict = |g: &AiGrant| {
             let alive = g.bound.as_ref().is_some_and(|b| proc_alive(b.proc));
-            judge(g.bound.as_ref(), &g.who, me, alive)
+            let root = g.bound.as_ref().and_then(|b| b.root).is_some_and(proc_alive);
+            judge(g.bound.as_ref(), &g.who, me, alive, root)
         };
         // Тот же агент переподключился — доступ переходит молча.
+        let app_name = app_grant_name();
+        let named = slot.iter().any(|g| g.who == app_name);
         if let Some(g) = slot.iter_mut().filter(|g| g.until > now).find(|g| verdict(g) == Bind::Resume) {
             let was = g.bound.as_ref().map(|b| b.proc.pid).unwrap_or(0);
+            let same_app = me.app() && g.bound.as_ref().is_some_and(|b| b.root == me.root);
             g.bound = Some(me.clone());
-            g.also.clear();
+            if same_app {
+                g.also.retain(|p| *p != me.proc && proc_alive(*p));
+            } else {
+                g.also.clear();
+            }
+            // Выданный по имени достался приложению — он теперь на все чаты.
+            if me.app() && !named {
+                g.who = app_name;
+            }
             let gwho = g.who.clone();
             drop(slot);
             println!("доступ ИИ «{gwho}»: тот же агент переподключился (процесс MCP {was} → {}), доступ сохранён{}",
                 me.proc.pid, if me.signer.is_empty() { String::new() } else { format!(" · клиент {}", me.signer) });
-            crate::audit::log_detail("ai_rebind", &me.cwd, &gwho, true, &crate::f2!(
-                "тот же агент переподключился: процесс MCP {} → {}",
-                "the same agent reconnected: MCP process {} → {}", was, me.proc.pid));
+            if !same_app {
+                crate::audit::log_detail("ai_rebind", &me.cwd, &gwho, true, &crate::f2!(
+                    "тот же агент переподключился: процесс MCP {} → {}",
+                    "the same agent reconnected: MCP process {} → {}", was, me.proc.pid));
+            }
             return Found::Mine(gwho);
         }
         if let Some(g) = slot.iter_mut().filter(|g| g.until > now).find(|g| verdict(g) == Bind::Sibling) {
@@ -9997,7 +10104,7 @@ impl Daemon {
                 "until": if g.until == u64::MAX { Value::Null } else { json!(g.until) },
                 "scope": {"kind": kind, "values": values},
                 "reveal": g.reveal, "edit": g.edit, "crit": g.crit.is_some(), "who": g.who,
-                "tg": g.tg, "mail": g.mail, "google": g.google,
+                "tg": g.tg, "mail": g.mail, "google": g.google, "auto": g.auto,
                 "pass": Self::pass_json(g),
                 // Какому процессу выдан — проверено службой (aibind.rs).
                 "peer": g.bound.as_ref().map(peer_json)})
@@ -10084,6 +10191,8 @@ impl Daemon {
         let crit_on = req.get("crit").and_then(Value::as_bool) == Some(true);
         let (tg, mail) = (Self::grant_list(req, "tg"), Self::grant_list(req, "mail"));
         let google = Self::grant_list(req, "google");
+        let auto = req.get("auto").and_then(Value::as_bool) == Some(true)
+            && !(tg.is_empty() && mail.is_empty() && google.is_empty());
         let who: String = req.get("who").and_then(Value::as_str).unwrap_or("").trim().chars().take(80).collect();
         if who.is_empty() {
             return json!({"ok": false, "error": t2(
@@ -10105,6 +10214,10 @@ impl Daemon {
                     .find(|g| g.who == who).and_then(|g| g.bound.clone()),
             }
         };
+        // Приложение Claude — один агент (aibind.rs): доступ общий на чаты, и
+        // называется он так же, а не именем чата, который попросил первым.
+        let app = bound.as_ref().is_some_and(|b| b.app());
+        let who = if app { app_grant_name() } else { who };
         let when = if minutes == 0 {
             t2("пока владелец не отзовёт", "until the owner revokes it").to_string()
         } else {
@@ -10118,7 +10231,8 @@ impl Daemon {
           + if crit_on { t2(", критичные без касания до конца срока", ", critical records without a touch until it ends") } else { "" }
           + &if tg.is_empty() { String::new() } else { format!(", Telegram: {}", Self::list_words(&tg)) }
           + &if mail.is_empty() { String::new() } else { format!(", {}: {}", t2("почта", "mail"), Self::list_words(&mail)) }
-          + &if google.is_empty() { String::new() } else { format!(", Google: {}", Self::list_words(&google)) };
+          + &if google.is_empty() { String::new() } else { format!(", Google: {}", Self::list_words(&google)) }
+          + if auto { t2(" — отправляет и меняет без вопроса", " — sends and changes without asking") } else { "" };
         let (dek_c, pin) = match self.ai_proof_pin(&reason, req.get("pin").and_then(Value::as_str)) {
             Ok(x) => x,
             Err(e) => return json!({"ok": false, "error": e}),
@@ -10126,7 +10240,7 @@ impl Daemon {
         // Новый доступ агента заменяет его прежний (и мастер-соединения).
         {
             let w = who.clone();
-            ai_drop(move |g| g.who == w);
+            ai_drop(move |g| g.who == w || (app && g.bound.as_ref().is_some_and(|b| b.app())));
         }
         let until = if minutes == 0 {
             u64::MAX
@@ -10148,6 +10262,7 @@ impl Daemon {
             tg,
             mail,
             google,
+            auto,
             cm: {
                 use rand::Rng;
                 format!("{:06x}", rand::thread_rng().gen::<u32>() & 0xff_ffff)
@@ -10163,7 +10278,7 @@ impl Daemon {
             let w = who.clone();
             std::thread::spawn(move || crate::telegram::ai_granted_notice(&w, &what, until));
         }
-        let mut out = json!({"ok": true, "ai": self.ai_json()});
+        let mut out = json!({"ok": true, "who": who, "ai": self.ai_json()});
         if !pass_err.is_empty() {
             out["pass_error"] = json!(pass_err);
         }
@@ -10657,6 +10772,9 @@ impl Daemon {
         // нет ни у одного посредника, и не чаще раза в полчаса.
         let agent: String = self.mcp_bind(&me, RebindAsk::of(action, req));
         CUR_AGENT.with(|c| *c.borrow_mut() = agent.clone());
+        if me.app() {
+            crate::audit::set_chat(me.chat());
+        }
         // Доступ «одним касанием»: на время этого запроса правки Vault
         // берут критичный ключ и PIN из выдачи, а не с карты (см. AI_HELD).
         let _held = self.ai_current().and_then(|g| HeldScope::set(&g));
@@ -10735,10 +10853,11 @@ impl Daemon {
                     return json!({"ok": false, "error": t2("доступа нет", "no access")});
                 };
                 let pid = req.get("pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
-                let Some(client) = g.bound.as_ref().and_then(|b| b.parent) else {
+                let roots = g.bound.as_ref().map(grant_roots).unwrap_or_default();
+                if roots.is_empty() {
                     return json!({"ok": false, "error": t2("у доступа нет клиента", "the access has no client")});
-                };
-                if pid <= 1 || holder_in_chain(&session_roots(client), pid, proc_step).is_none() {
+                }
+                if pid <= 1 || holder_in_chain(&roots, pid, proc_step).is_none() {
                     return json!({"ok": false, "error": t2("процесс не из сессии этого агента", "the process is not from this agent's session")});
                 }
                 let start = proc_step(pid).map(|(_, s)| s).unwrap_or(0);
@@ -10780,8 +10899,8 @@ impl Daemon {
                     let boxes = if g.mail.is_empty() { Vec::new() } else {
                         mail_boxes_for(&g.mail, &crate::mail::load(), mail_folders_known)
                     };
-                    json!({"left": left, "scope": scope, "reveal": g.reveal, "edit": g.edit,
-                        "crit": g.crit.is_some(), "tg": g.tg, "mail": g.mail, "google": g.google,
+                    json!({"who": g.who, "left": left, "scope": scope, "reveal": g.reveal, "edit": g.edit,
+                        "crit": g.crit.is_some(), "tg": g.tg, "mail": g.mail, "google": g.google, "auto": g.auto,
                         "mailboxes": boxes,
                         "pass": Self::pass_json(&g),
                         "cm": g.cm,
@@ -11826,7 +11945,7 @@ impl crate::mail::Host for MailHost<'_> {
         ai_gate(agent, "mail", item)
     }
     fn confirm(&self, agent: &str, text: &str) -> bool {
-        ai_confirm(agent, text, 120)
+        ai_confirm_service(agent, text)
     }
     fn audit(&self, ev: &str, target: &str, ok: bool, detail: &str) {
         crate::audit::log_detail(ev, target, &self.client, ok, detail);
@@ -12646,7 +12765,7 @@ mod tests {
         AI_GRANT.lock().unwrap().push(AiGrant {
             until: u64::MAX, scope: AiScope::Names(vec![]), reveal: false, edit: false, crit: None, pin: None,
             snap: None, who: who.clone(), bound: Some(old), also: vec![ProcId { pid: 90_000_009, start: 1 }],
-            tg: vec![], mail: vec![], google: vec![], cm: "test00".into(), pass: None,
+            tg: vec![], mail: vec![], google: vec![], auto: false, cm: "test00".into(), pass: None,
         });
         let state = || {
             let g = AI_GRANT.lock().unwrap();
@@ -12678,6 +12797,71 @@ mod tests {
             assert!(matches!(Daemon::mcp_find(&app(90_000_006, 93_000_001, "T/app")), Found::None));
         }
         AI_GRANT.lock().unwrap().retain(|g| g.who != who);
+    }
+
+    /// «Без вопроса» действует только у доступа с галочкой и только у его
+    /// держателя. Ветку с вопросом не трогаем: она ждёт окна.
+    #[test]
+    fn bez_voprosa_tolko_s_galochkoy() {
+        use super::{ai_confirm_service, AiGrant, AiScope, AI_GRANT, CUR_PROC};
+        use crate::aibind::{McpPeer, ProcId};
+        let me = ProcId { pid: 90_002_001, start: 1 };
+        let peer = McpPeer { proc: me, parent: None, parent_name: String::new(), cwd: "/t".into(),
+            client: "Авто".into(), session: String::new(), root: None, signer: String::new() };
+        AI_GRANT.lock().unwrap().push(AiGrant {
+            until: u64::MAX, scope: AiScope::Names(vec![]), reveal: false, edit: false, crit: None, pin: None,
+            snap: None, who: "Авто · t".into(), bound: Some(peer), also: vec![],
+            tg: vec!["*".into()], mail: vec![], google: vec![], auto: true, cm: "test02".into(), pass: None,
+        });
+        CUR_PROC.with(|c| c.set(Some(me)));
+        let t = std::time::Instant::now();
+        assert!(ai_confirm_service("Авто · t", "отправить"));
+        assert!(t.elapsed().as_secs() < 2, "окна не ждём");
+        CUR_PROC.with(|c| c.set(None));
+        AI_GRANT.lock().unwrap().retain(|g| g.cm != "test02");
+    }
+
+    /// Приложение Claude — один доступ на все чаты: просьба пришла через
+    /// обычный ssh, потом приходят чаты под разными именами.
+    #[test]
+    fn prilozhenie_claude_odin_dostup() {
+        use super::{app_grant_name, grant_roots, proc_start, AiGrant, AiScope, Daemon, Found, AI_GRANT};
+        use crate::aibind::{McpPeer, ProcId, NO_PROC};
+        let me = std::process::id() as i32;
+        let Some(start) = proc_start(me) else { return };
+        // «Приложение» — живой процесс теста; подпись своя, чтобы не
+        // пересечься с другими тестами в общем списке доступов.
+        let app = ProcId { pid: me, start };
+        let signer = "TEST-ODIN/com.anthropic.claudefordesktop";
+        let chat = |pid: i32, dir: &str, root: ProcId| McpPeer {
+            proc: ProcId { pid, start: 1 },
+            parent: Some(ProcId { pid: pid + 1_000, start: 1 }),
+            parent_name: "claude".into(),
+            cwd: dir.into(),
+            client: "Claude Code".into(),
+            session: String::new(),
+            root: Some(root),
+            signer: signer.into(),
+        };
+        let asked = McpPeer { proc: NO_PROC, parent: None, ..chat(0, "/", app) };
+        assert_eq!(grant_roots(&asked), vec![app], "терминалы всех чатов — под приложением");
+        AI_GRANT.lock().unwrap().push(AiGrant {
+            until: u64::MAX, scope: AiScope::Names(vec![]), reveal: false, edit: false, crit: None, pin: None,
+            snap: None, who: "Claude Code · Первый".into(), bound: Some(asked), also: vec![],
+            tg: vec![], mail: vec![], google: vec![], auto: false, cm: "test01".into(), pass: None,
+        });
+        let name = app_grant_name();
+        for (pid, dir) in [(90_001_001, "/t/Первый"), (90_001_002, "/t/Второй"), (90_001_003, "/")] {
+            assert!(matches!(Daemon::mcp_find(&chat(pid, dir, app)), Found::Mine(g) if g == name), "{dir}");
+        }
+        // Другой экземпляр при живом первом — чужой.
+        let second = ProcId { pid: 91_001_000, start: 1 };
+        assert!(matches!(Daemon::mcp_find(&chat(90_001_004, "/t/Первый", second)), Found::None));
+        // Приложение умерло — новое той же подписи получает доступ молча.
+        AI_GRANT.lock().unwrap().iter_mut().find(|g| g.cm == "test01").unwrap()
+            .bound.as_mut().unwrap().root = Some(ProcId { pid: 91_001_001, start: 1 });
+        assert!(matches!(Daemon::mcp_find(&chat(90_001_005, "/t/Третий", second)), Found::Mine(g) if g == name));
+        AI_GRANT.lock().unwrap().retain(|g| g.cm != "test01");
     }
 
     #[test]

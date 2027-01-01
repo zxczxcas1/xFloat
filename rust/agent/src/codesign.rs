@@ -472,43 +472,80 @@ const ANTHROPIC_TEAM: &str = "Q6L2SF6YDW";
 #[cfg(target_os = "macos")]
 const AGENT_APPS: &[&str] = &["com.anthropic.claudefordesktop", "com.anthropic.claude-code"];
 
+/// Приложение Claude: стоит над Claude Code своих чатов.
+#[cfg(target_os = "macos")]
+const DESKTOP_APP: &str = "com.anthropic.claudefordesktop";
+
+/// Программа Anthropic из известных нам (или её пусковая обёртка
+/// `disclaimer`) — с целой подписью издателя. Обёртку узнаём тоже только
+/// по подписи: программу с таким именем может положить кто угодно.
+#[cfg(target_os = "macos")]
+fn anthropic_id(pid: i32) -> Option<String> {
+    let code = code_of_pid(pid)?;
+    let id = identifier_of(&code)?;
+    if id != "disclaimer" && !AGENT_APPS.contains(&id.as_str()) {
+        return None;
+    }
+    satisfies(code.as_CFTypeRef(), &format!(
+        "anchor apple generic and identifier \"{id}\" and certificate leaf[subject.OU] = \"{ANTHROPIC_TEAM}\""))
+        .then_some(id)
+}
+
 /// Клиент процесса MCP, если он подписан известным издателем: номер
-/// процесса и «издатель/программа». Пусковую обёртку приложения Claude
-/// (`disclaimer`) проходим, но только с той же подписью: программу с таким
-/// именем может положить кто угодно.
+/// процесса и «издатель/программа». Пусковую обёртку проходим. Claude Code,
+/// запущенный приложением Claude (чат в приложении), — это приложение:
+/// между ними только подписанные программы того же издателя.
 ///
 /// Гонка с переиспользованием номера — как в `browser_parent`: родство
 /// перепроверяем после проверки подписи.
 #[cfg(target_os = "macos")]
 pub fn agent_client(pid: i32) -> Option<(i32, String)> {
     let mut chain = vec![pid];
-    let mut p = ppid(pid)?;
-    for _ in 0..3 {
-        if p <= 1 {
-            return None;
-        }
-        let code = code_of_pid(p)?;
-        let id = identifier_of(&code)?;
-        let launcher = id == "disclaimer";
-        if !launcher && !AGENT_APPS.contains(&id.as_str()) {
-            return None;
-        }
-        if !satisfies(code.as_CFTypeRef(), &format!(
-            "anchor apple generic and identifier \"{id}\" and certificate leaf[subject.OU] = \"{ANTHROPIC_TEAM}\"")) {
-            return None;
-        }
+    // Клиент и длина цепочки до него.
+    let mut found: Option<(String, usize)> = None;
+    for _ in 0..6 {
+        let Some(p) = ppid(chain[chain.len() - 1]).filter(|p| *p > 1) else { break };
+        let Some(id) = anthropic_id(p) else { break };
         chain.push(p);
-        if !launcher {
-            return chain.windows(2).all(|w| ppid(w[0]) == Some(w[1]))
-                .then(|| (p, format!("{ANTHROPIC_TEAM}/{id}")));
+        if id == DESKTOP_APP {
+            found = Some((id, chain.len()));
+            break;
         }
-        p = ppid(p)?;
+        if id != "disclaimer" && found.is_none() {
+            found = Some((id, chain.len()));
+        }
+    }
+    let (id, n) = found?;
+    chain[..n].windows(2).all(|w| ppid(w[0]) == Some(w[1]))
+        .then(|| (chain[n - 1], format!("{ANTHROPIC_TEAM}/{id}")))
+}
+
+/// Чей это процесс из терминала агента (ssh): ближайший сверху Claude Code
+/// или приложение Claude с целой подписью. Между ними — любые программы:
+/// оболочки, git, скрипты.
+#[cfg(target_os = "macos")]
+pub fn agent_over(pid: i32) -> Option<(i32, String)> {
+    let mut chain = vec![pid];
+    for _ in 0..24 {
+        let p = ppid(chain[chain.len() - 1]).filter(|p| *p > 1)?;
+        chain.push(p);
+        let Some(id) = anthropic_id(p).filter(|id| id != "disclaimer") else { continue };
+        if !chain.windows(2).all(|w| ppid(w[0]) == Some(w[1])) {
+            return None;
+        }
+        // Чат приложения — само приложение.
+        return Some(agent_client(p).filter(|(_, s)| id != DESKTOP_APP && s.ends_with(DESKTOP_APP))
+            .unwrap_or_else(|| (p, format!("{ANTHROPIC_TEAM}/{id}"))));
     }
     None
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn agent_client(_pid: i32) -> Option<(i32, String)> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+pub fn agent_over(_pid: i32) -> Option<(i32, String)> {
     None
 }
 
@@ -697,7 +734,7 @@ mod tests {
     fn podpis_klienta_vzhivuyu() {
         for p in std::env::var("XF_PIDS").unwrap_or_default().split(',').filter_map(|p| p.parse::<i32>().ok()) {
             let t = std::time::Instant::now();
-            eprintln!("{p}: {:?} за {:?}", super::agent_client(p), t.elapsed());
+            eprintln!("{p}: клиент {:?} за {:?}; над процессом {:?}", super::agent_client(p), t.elapsed(), super::agent_over(p));
         }
     }
 

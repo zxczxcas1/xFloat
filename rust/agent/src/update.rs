@@ -62,8 +62,16 @@ pub const PUBLIC_REPO: &str = "https://github.com/zxczxcas1/xFloat";
 
 /// Прежний канал по умолчанию — закрытый репозиторий с токеном в пакете.
 /// Настройку, где он записан как был (никто его не менял), переводим
-/// на открытый канал при чтении.
-const OLD_DEFAULT_REPO: &str = "";
+/// на открытый канал при чтении. Здесь только сумма адреса: программа
+/// публичная, и адрес внутреннего сервера ей знать незачем.
+const OLD_DEFAULT_REPO_SHA256: &str = "b4b03dde3f3129aa53cac4bfe098cb01b76a7ebc5a751f841a9421931632524c";
+
+/// Записан ли в настройке прежний закрытый канал.
+fn is_old_default(repo: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let r = repo.trim_end_matches('/').trim_end_matches(".git");
+    Sha256::digest(r.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() == OLD_DEFAULT_REPO_SHA256
+}
 
 /// Репозиторий на GitHub: релизы открыты, токен туда не отправляем
 /// никогда — ни из записи, ни из пакета.
@@ -303,7 +311,7 @@ pub fn load() -> Config {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    if c.repo.trim_end_matches('/').trim_end_matches(".git") == OLD_DEFAULT_REPO {
+    if is_old_default(&c.repo) {
         c.repo = PUBLIC_REPO.into();
     }
     c
@@ -712,6 +720,16 @@ mod tests {
         // Старый конфиг без поля читается и получает то же имя.
         let old: Config = serde_json::from_str(r#"{"repo":"https://x/y/z"}"#).unwrap();
         assert_eq!(old.token_record, "update-bot");
+    }
+
+    /// Настройка, где записан прежний закрытый канал, переезжает на открытый,
+    /// а чужой адрес остаётся как есть.
+    #[test]
+    fn old_channel_is_known_by_its_hash() {
+        assert_eq!(OLD_DEFAULT_REPO_SHA256.len(), 64);
+        assert!(!is_old_default(PUBLIC_REPO));
+        assert!(!is_old_default("https://git.example.net/acme/xFloat"));
+        assert!(!is_old_default(""));
     }
 
     /// Файл с общим токеном кладёт скрипт сборки, и мусор туда попадает

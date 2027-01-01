@@ -5,6 +5,26 @@
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Only the latest releases are listed here.
 
+## [0.4.65] — 2027-01-01
+
+### Added
+- **Mail, Google and Telegram without a question.** A switch when you
+  grant AI access: the agent sends, moves and trashes at once, and
+  everything stays in the journal. Sharing passwords with people, deleting
+  records and server keys always ask.
+
+### Changed
+- **The Claude app on the Mac is one agent.** Access granted to one chat
+  works in all chats of the app. The app is recognised by its signature;
+  the journal says which chat acted.
+- Packages no longer contain build machine paths; their links lead to the
+  website and GitHub.
+
+### Fixed
+- Agents cannot open the chat with the notification bot.
+- Access granted from a plain `ssh` request works at once; before, every
+  login asked for a touch until the first xFloat tool call.
+
 ## [0.4.64] — 2027-01-01
 
 ### Added
@@ -181,6 +201,26 @@ Only the latest releases are listed here.
 - Linux: the tray icon on GNOME, COSMIC and Unity.
 
 ## По-русски
+
+### [0.4.65] — 2027-01-01
+
+**Добавлено**
+- **Почта, Google и Telegram — без вопроса.** Переключатель при выдаче
+  доступа ИИ: агент отправляет, переносит и убирает в корзину сразу, всё
+  остаётся в журнале. Передача паролей людям, удаление записей и ключи
+  серверов спрашивают всегда.
+
+**Изменено**
+- **Приложение Claude на Маке — один агент.** Доступ, выданный одному
+  чату, действует во всех чатах приложения. Узнаётся оно по подписи;
+  журнал пишет, из какого чата пришло действие.
+- В пакетах больше нет путей сборочной машины, ссылки ведут на сайт и
+  GitHub.
+
+**Исправлено**
+- Чат с ботом уведомлений закрыт для агентов.
+- Доступ, выданный по просьбе из обычного `ssh`, действует сразу. Раньше
+  до первого вызова инструмента xFloat каждый вход просил касание.
 
 ### [0.4.64] — 2027-01-01
 

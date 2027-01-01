@@ -252,6 +252,9 @@ class AppSettings extends ChangeNotifier {
     notifyListeners();
   }
   String grantPreset = 'use';
+  /// «Полный доступ»: почта, Google и Telegram — без вопроса. Запоминается
+  /// вместе с выбором.
+  bool grantAuto = false;
 
   Map<String, Map<String, String>> people = {};
 
@@ -325,6 +328,7 @@ class AppSettings extends ChangeNotifier {
         hiddenTabs = [for (final x in (j['hidden_tabs'] as List)) x.toString()];
       }
       grantPreset = j['grant_preset'] == 'full' ? 'full' : 'use';
+      grantAuto = j['grant_auto'] == true;
       if (j['favorites'] is List) {
         favorites = [for (final x in (j['favorites'] as List)) x.toString()];
       }
@@ -390,6 +394,7 @@ class AppSettings extends ChangeNotifier {
         'favorites': favorites,
         'hidden_tabs': hiddenTabs,
         'grant_preset': grantPreset,
+        'grant_auto': grantAuto,
         'people': people,
         'reg': regChoice,
         'regOff': regOff.toList(),
