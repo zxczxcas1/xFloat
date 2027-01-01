@@ -1244,6 +1244,19 @@ pub fn mcp_op(action: &str, req: &Value, agent: &str, host: &dyn Host, a: &Accou
                         Some(Err(e)) => return mail::fail_any(e),
                         None => return mail::fail(t2("нужно правило: rule", "rule is needed")),
                     };
+                    // Роль («sent», «архив») — в имя папки сейчас: прогоны идут
+                    // без агента и папку ищут по имени.
+                    let mut r = r;
+                    r.folder = match mail::folder_for_agent(host, a, agent, &r.folder) {
+                        Ok(f) => f,
+                        Err(v) => return v,
+                    };
+                    if let Some(to) = r.action.strip_prefix("move_to:") {
+                        r.action = match mail::folder_for_agent(host, a, agent, to) {
+                            Ok(f) => format!("move_to:{f}"),
+                            Err(v) => return v,
+                        };
+                    }
                     if let Err(e) = gate(&r.folder) {
                         return mail::fail(e);
                     }
@@ -1350,7 +1363,7 @@ mod tests {
     const NOW: i64 = 1_797_156_000;
 
     fn head(from: &str, subject: &str, age_h: i64) -> Header {
-        Header { uid: Uid::Num(1), from: from.into(), subject: subject.into(),
+        Header { folder: String::new(), uid: Uid::Num(1), from: from.into(), subject: subject.into(),
                  received: if age_h < 0 { 0 } else { NOW - age_h * 3600 }, ..Default::default() }
     }
 

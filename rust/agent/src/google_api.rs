@@ -268,29 +268,13 @@ fn draft_of(req: &Value) -> crate::mail::Draft {
         text: req.get("text").and_then(Value::as_str).unwrap_or("").to_string() }
 }
 
-/// Вложение от агента: {name, data_b64}. Его файл читает процесс MCP —
-/// служба чужих путей не открывает.
-fn attachment(req: &Value) -> Result<Option<(String, Vec<u8>)>, String> {
-    let Some(a) = req.get("attachment").filter(|v| !v.is_null()) else { return Ok(None) };
-    use base64::Engine;
-    let name: String = a["name"].as_str().unwrap_or("").chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').take(120).collect();
-    let data = base64::engine::general_purpose::STANDARD.decode(a["data_b64"].as_str().unwrap_or(""))
-        .map_err(|_| t2("вложение не разобрать", "the attachment cannot be decoded").to_string())?;
-    if name.is_empty() || data.is_empty() {
-        return Err(t2("у вложения нет имени или содержимого", "the attachment has no name or content").into());
-    }
-    if data.len() > FILE_CAP {
-        return Err(t2("вложение больше 25 МБ", "the attachment is over 25 MB").into());
-    }
-    Ok(Some((name, data)))
+pub fn send_preview(acc: &Account, d: &crate::mail::Draft, x: &crate::mail::Extra) -> String {
+    crate::mail::send_preview_rich(&gmail_account(acc), d, x)
 }
 
-pub fn send_preview(acc: &Account, d: &crate::mail::Draft, attach: Option<&str>) -> String {
-    let mut s = crate::mail::send_preview(&gmail_account(acc), d);
-    if let Some(n) = attach {
-        s.push_str(&f2!("\n\nВложение: {n}", "\n\nAttachment: {n}"));
-    }
-    s
+/// Хвост строки журнала: имена вложений (без содержимого).
+fn files_tail(x: &crate::mail::Extra) -> String {
+    if x.files.is_empty() { String::new() } else { format!(" + {}", crate::mail::files_words(&x.files, 240, false)) }
 }
 
 /// Письмо через Gmail API: загрузка message/rfc822 (до 35 МБ, без base64).
@@ -431,29 +415,42 @@ fn gmail(op: &str, req: &Value, api: &Api, ask: Ask) -> Result<Done, String> {
             done(json!({"trashed": n}), format!("{n}"))
         }
         "draft" => {
-            let d = draft_of(req);
-            let msg = crate::mail::compose(&gmail_account(acc), &d, false).map_err(|e| format!("{e:#}"))?;
+            let mut d = draft_of(req);
+            let x = crate::mail::extra_of(req, &mut d)?;
+            let msg = crate::mail::compose_all(&gmail_account(acc), &d, false, x.html.as_ref(), &x.files())
+                .map_err(|e| format!("{e:#}"))?;
             let raw = msg.formatted();
-            use base64::Engine;
-            let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
-            let mut m = json!({"raw": b});
-            if !s(req, "thread_id").is_empty() {
-                m["threadId"] = json!(s(req, "thread_id"));
-            }
-            let v = api.json("POST", &format!("{GMAIL}/drafts"), Some(json!({"message": m})), gm)?;
-            done(json!({"draft_id": v["id"], "message_id": v.pointer("/message/id")}),
-                format!("→ {} «{}»", short(&d.to, 120), short(&d.subject, 80)))
+            let thread = s(req, "thread_id");
+            let v = if x.files.is_empty() {
+                use base64::Engine;
+                let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+                let mut m = json!({"raw": b});
+                if !thread.is_empty() {
+                    m["threadId"] = json!(thread);
+                }
+                api.json("POST", &format!("{GMAIL}/drafts"), Some(json!({"message": m})), gm)?
+            } else if thread.is_empty() {
+                // С вложениями — загрузкой message/rfc822, как отправка.
+                api.call("POST", &format!("{GMAIL_UP}/drafts?uploadType=media"),
+                    Body::Bytes { ctype: "message/rfc822".into(), data: raw }, Some(gm))?.json()
+            } else {
+                // В переписку: описание (threadId) и письмо одной составной загрузкой.
+                let (ctype, body) = multipart(&json!({"message": {"threadId": thread}}), "message/rfc822", &raw);
+                api.call("POST", &format!("{GMAIL_UP}/drafts?uploadType=multipart"),
+                    Body::Bytes { ctype, data: body }, Some(gm))?.json()
+            };
+            done(json!({"draft_id": v["id"], "message_id": v.pointer("/message/id"), "attachments": x.files.len()}),
+                format!("→ {} «{}»{}", short(&d.to, 120), short(&d.subject, 80), files_tail(&x)))
         }
         "send" => {
-            let d = draft_of(req);
-            let att = attachment(req)?;
-            let msg = crate::mail::compose_with(&gmail_account(acc), &d, att.as_ref().map(|(n, b)| (n.as_str(), b.as_slice())))
+            let mut d = draft_of(req);
+            let x = crate::mail::extra_of(req, &mut d)?;
+            let msg = crate::mail::compose_all(&gmail_account(acc), &d, true, x.html.as_ref(), &x.files())
                 .map_err(|e| format!("{e:#}"))?;
-            ask(send_preview(acc, &d, att.as_ref().map(|(n, _)| n.as_str())))?;
+            ask(send_preview(acc, &d, &x))?;
             let v = send_raw(api, msg.formatted())?;
             done(json!({"id": v["id"], "thread_id": v["threadId"]}),
-                format!("→ {} «{}»{}", short(&d.to, 120), short(&d.subject, 80),
-                    att.map(|(n, _)| format!(" + {n}")).unwrap_or_default()))
+                format!("→ {} «{}»{}", short(&d.to, 120), short(&d.subject, 80), files_tail(&x)))
         }
         "filters" => {
             let labels = api.json("GET", &format!("{GMAIL}/labels"), None, gm)?;
@@ -581,19 +578,31 @@ fn upload_data(req: &Value) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn mime_by_name(name: &str) -> &'static str {
+/// Тип файла по расширению — для загрузки на Диск и для вложений писем.
+pub(crate) fn mime_by_name(name: &str) -> &'static str {
     match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
         "txt" | "log" => "text/plain",
         "md" => "text/markdown",
         "csv" => "text/csv",
         "html" | "htm" => "text/html",
         "json" => "application/json",
+        "xml" => "application/xml",
         "pdf" => "application/pdf",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
         "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "rtf" => "application/rtf",
+        "doc" => "application/msword",
+        "xls" => "application/vnd.ms-excel",
+        "ppt" => "application/vnd.ms-powerpoint",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
         _ => "application/octet-stream",
     }
 }
@@ -1197,6 +1206,59 @@ mod tests {
         let log = h.log.borrow();
         assert_eq!(log[0].0, "google_send");
         assert!(!log[0].3.contains("Добрый день"), "тело письма в журнал не идёт");
+    }
+
+    #[test]
+    fn pismo_s_oformleniem_i_faylami() {
+        fresh("owner@example.com");
+        let html = "<p>Итоги за <b>ноябрь</b></p><table><tr><td>Аренда</td><td>120 000</td></tr></table>";
+        let files = json!([{"name": "a.pdf", "data_b64": "JVBERg=="}, {"name": "b.csv", "data_b64": "YTtiCg=="}]);
+        let send = json!({"op": "send", "to": "ivan@example.com", "subject": "Отчёт", "html": html, "attachments": files});
+        let f = Fake::new(vec![(200, TOKEN_OK), (200, r#"{"id":"s1","threadId":"t9"}"#)]);
+        let h = H::new(&f, &["owner@example.com/gmail#send"], true);
+        let r = mcp_op("gmail", &send, "claude", &h, &cfg());
+        assert_eq!(r["id"], "s1", "{r}");
+        let asked = h.asked.borrow()[0].clone();
+        assert!(asked.contains("a.pdf") && asked.contains("b.csv") && asked.contains("Аренда | 120 000"), "{asked}");
+        assert!(asked.find("a.pdf").unwrap() < asked.find("Итоги за ноябрь").unwrap(), "вложения выше текста: {asked}");
+        let body = &f.bodies()[1];
+        assert!(body.contains("multipart/mixed") && body.contains("multipart/alternative") && body.contains("text/html"), "{body}");
+        assert!(body.contains("filename=\"a.pdf\"") && body.contains("filename=\"b.csv\""));
+        assert!(h.log.borrow()[0].3.contains("+ a.pdf, b.csv"), "{:?}", h.log.borrow()[0]);
+        // Скрипт в HTML — отказ до вопроса и до сети.
+        let f = Fake::new(vec![(200, TOKEN_OK)]);
+        let h = H::new(&f, &["owner@example.com/gmail#send"], true);
+        let mut bad = send.clone();
+        bad["html"] = json!("<script>x</script>");
+        let r = mcp_op("gmail", &bad, "claude", &h, &cfg());
+        assert!(r["error"].as_str().unwrap().contains("<script>"), "{r}");
+        assert!(h.asked.borrow().is_empty() && !f.urls().iter().any(|u| u.contains("/send")));
+
+        // Черновик с файлами — загрузкой message/rfc822.
+        let draft = json!({"op": "draft", "subject": "Отчёт", "html": html, "attachments": files});
+        let f = Fake::new(vec![(200, TOKEN_OK), (200, r#"{"id":"d1","message":{"id":"m1"}}"#)]);
+        let h = H::new(&f, &["owner@example.com/gmail"], true);
+        let r = mcp_op("gmail", &draft, "claude", &h, &cfg());
+        assert_eq!(r["draft_id"], "d1", "{r}");
+        assert_eq!(r["attachments"], 2);
+        assert!(f.urls()[1].starts_with("POST https://gmail.googleapis.com/upload/gmail/v1/users/me/drafts?uploadType=media"), "{:?}", f.urls());
+        assert!(f.bodies()[1].contains("filename=\"a.pdf\"") && h.asked.borrow().is_empty(), "черновик без вопроса");
+        // В переписку — составной загрузкой с threadId.
+        let mut th = draft.clone();
+        th["thread_id"] = json!("t9");
+        let f = Fake::new(vec![(200, TOKEN_OK), (200, r#"{"id":"d2","message":{"id":"m2"}}"#)]);
+        let h = H::new(&f, &["owner@example.com/gmail"], true);
+        assert_eq!(mcp_op("gmail", &th, "claude", &h, &cfg())["draft_id"], "d2");
+        assert!(f.urls()[1].contains("/upload/gmail/v1/users/me/drafts?uploadType=multipart"));
+        assert!(f.bodies()[1].contains("{\"message\":{\"threadId\":\"t9\"}}") && f.bodies()[1].contains("Content-Type: message/rfc822"));
+        // С оформлением, но без файлов — прежним запросом.
+        let mut plain = draft.clone();
+        plain.as_object_mut().unwrap().remove("attachments");
+        let f = Fake::new(vec![(200, TOKEN_OK), (200, r#"{"id":"d3","message":{"id":"m3"}}"#)]);
+        let h = H::new(&f, &["owner@example.com/gmail"], true);
+        assert_eq!(mcp_op("gmail", &plain, "claude", &h, &cfg())["draft_id"], "d3");
+        assert!(f.urls()[1].ends_with("/gmail/v1/users/me/drafts"), "{:?}", f.urls());
+        assert!(f.bodies()[1].starts_with("{\"message\":{\"raw\":"));
     }
 
     #[test]

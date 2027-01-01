@@ -1,4 +1,5 @@
 
+use crate::tg_files::TgFile;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -1263,11 +1264,16 @@ pub(crate) struct Msg {
     pub from: String,
     pub out: bool,
     pub text: String,
+    pub file: Option<TgFile>,
 }
 
 impl Msg {
     fn json(&self) -> Value {
-        json!({"id": self.id, "date": self.date, "from": self.from, "out": self.out, "text": self.text})
+        let mut v = json!({"id": self.id, "date": self.date, "from": self.from, "out": self.out, "text": self.text});
+        if let Some(f) = &self.file {
+            v["file"] = f.json();
+        }
+        v
     }
 }
 
@@ -1338,8 +1344,15 @@ pub(crate) fn parse_since(v: Option<&Value>, now: i64) -> Result<i64, String> {
 pub(crate) trait Backend {
     fn chats(&self, limit: usize) -> Result<Vec<Chat>, String>;
     fn chat(&self, id: i64) -> Result<Chat, String>;
-    /// Сообщения чата, старые первыми; не старше `since` (0 — без границы).
-    fn history(&self, chat: i64, limit: usize, since: i64) -> Result<Vec<Msg>, String>;
+    /// Сообщения чата, старые первыми; не старше `since` (0 — без границы)
+    /// и раньше сообщения `before` (0 — с самого свежего).
+    fn history(&self, chat: i64, limit: usize, since: i64, before: i64) -> Result<Vec<Msg>, String>;
+    /// Одно сообщение чата по id.
+    fn message(&self, chat: i64, id: i64) -> Result<Msg, String>;
+    /// Скачать файл сообщения.
+    fn fetch(&self, _f: &TgFile) -> Result<Vec<u8>, String> {
+        Err(t2("этот канал не отдаёт файлы", "this channel does not give files").into())
+    }
     /// Отправить текст; Ok — постоянный id сообщения.
     fn send(&self, chat: i64, text: &str) -> Result<i64, String>;
     /// Отправить файл с подписью («Поделиться»). По умолчанию — отказ:
@@ -1391,11 +1404,11 @@ impl Backend for Live {
         request(&self.0, json!({"@type": "getChat", "chat_id": id}), Duration::from_secs(20)).map(|c| chat_of(&c))
     }
 
-    fn history(&self, chat: i64, limit: usize, since: i64) -> Result<Vec<Msg>, String> {
+    fn history(&self, chat: i64, limit: usize, since: i64, before: i64) -> Result<Vec<Msg>, String> {
         let wait = Duration::from_secs(30);
         let mut names: HashMap<String, String> = HashMap::new();
         let mut out: Vec<Msg> = Vec::new();
-        let mut from_id = 0i64;
+        let mut from_id = before;
         // Первый вызов getChatHistory часто отдаёт одно сообщение (TDLib
         // догружает с сервера) — добираем порциями.
         for _ in 0..12 {
@@ -1413,6 +1426,10 @@ impl Backend for Live {
                 let id = m.get("id").and_then(Value::as_i64).unwrap_or(0);
                 let date = m.get("date").and_then(Value::as_i64).unwrap_or(0);
                 from_id = id;
+                // Само сообщение `before` агент уже видел.
+                if before > 0 && id >= before {
+                    continue;
+                }
                 if since > 0 && date < since {
                     older = true;
                     break;
@@ -1424,6 +1441,7 @@ impl Backend for Live {
                     from,
                     out: m.get("is_outgoing").and_then(Value::as_bool) == Some(true),
                     text: text_of(m.get("content").unwrap_or(&Value::Null)),
+                    file: crate::tg_files::of_td(m),
                 });
                 if out.len() >= limit {
                     break;
@@ -1435,6 +1453,52 @@ impl Backend for Live {
         }
         out.reverse();
         Ok(out)
+    }
+
+    fn message(&self, chat: i64, id: i64) -> Result<Msg, String> {
+        if !self.ready() {
+            return Err(not_connected());
+        }
+        let m = request(&self.0, json!({"@type": "getMessage", "chat_id": chat, "message_id": id}), Duration::from_secs(20))
+            .map_err(|e| if e.eq_ignore_ascii_case("not found") { no_message(id) } else { e })?;
+        Ok(Msg {
+            id,
+            date: m.get("date").and_then(Value::as_i64).unwrap_or(0),
+            from: sender_name(&self.0, m.get("sender_id").unwrap_or(&Value::Null), &mut HashMap::new()),
+            out: m.get("is_outgoing").and_then(Value::as_bool) == Some(true),
+            text: text_of(m.get("content").unwrap_or(&Value::Null)),
+            file: crate::tg_files::of_td(&m),
+        })
+    }
+
+    /// TDLib качает файл в свой каталог; байты забираем и копию стираем —
+    /// чужие документы на диске службы не копятся.
+    fn fetch(&self, f: &TgFile) -> Result<Vec<u8>, String> {
+        // По одному: два запроса на один файл стёрли бы его друг у друга.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let id: i64 = f.handle.parse().map_err(|_| t2("файл не найден", "the file was not found").to_string())?;
+        let wait = Duration::from_secs(crate::tg_files::secs_for(f.size, 60));
+        let r = request(&self.0, json!({"@type": "downloadFile", "file_id": id, "priority": 32,
+            "offset": 0, "limit": 0, "synchronous": true}), wait);
+        let short = Duration::from_secs(10);
+        let bytes = r.and_then(|v| {
+            let path = v.pointer("/local/path").and_then(Value::as_str).unwrap_or("");
+            // Только из каталога TDLib: у отправленного отсюда файла путь
+            // может вести на исходный файл на этой машине.
+            let home = acct_dir(&self.0).canonicalize().map_err(|e| e.to_string())?;
+            let full = Path::new(path).canonicalize().ok().filter(|p| p.starts_with(&home));
+            match full {
+                Some(p) if v.pointer("/local/is_downloading_completed") == Some(&Value::Bool(true)) =>
+                    std::fs::read(p).map_err(|e| e.to_string()),
+                _ => Err(t2("Telegram не отдал файл — попробуй ещё раз", "Telegram did not give the file — try again").into()),
+            }
+        });
+        if bytes.is_err() {
+            let _ = request(&self.0, json!({"@type": "cancelDownloadFile", "file_id": id, "only_if_pending": false}), short);
+        }
+        let _ = request(&self.0, json!({"@type": "deleteFile", "file_id": id}), short);
+        bytes
     }
 
     fn send(&self, chat: i64, text: &str) -> Result<i64, String> {
@@ -1478,7 +1542,17 @@ impl Live {
                     "document": {"@type": "inputFileLocal", "path": path.to_string_lossy()},
                     "disable_content_type_detection": true},
                 "caption": caption}}), Duration::from_secs(30))?;
-        self.wait_sent(chat, r.get("id").and_then(Value::as_i64).unwrap_or(0), 90)
+        let tmp = r.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let sent = self.wait_sent(chat, tmp, crate::tg_files::secs_for(size, 90));
+        if sent.is_err() {
+            // Недосланное снимаем: файл сейчас сотрётся, а сообщение
+            // осталось бы висеть в чате с ошибкой. Уже ушедшее это не
+            // тронет — у него другой, постоянный id.
+            let _ = request(&self.0, json!({"@type": "deleteMessages", "chat_id": chat, "message_ids": [tmp],
+                "revoke": false}), Duration::from_secs(10));
+        }
+        sent
     }
 }
 
@@ -1671,6 +1745,22 @@ pub(crate) fn op_chats(b: &dyn Backend, pol: &Policy, query: &str, limit: usize)
     json!({"ok": true, "chats": out})
 }
 
+fn no_message(id: i64) -> String {
+    crate::f2!("сообщения {} в этом чате нет — возьми id из xfloat_tg_read", "no message {} in this chat — take the id from xfloat_tg_read", id)
+}
+
+/// Номер сообщения (`message_id`, `before`) — числом или строкой.
+fn message_id_of(req: &Value, key: &str) -> Result<Option<i64>, String> {
+    let bad = || crate::f2!("{} — число из xfloat_tg_read", "{} is a number from xfloat_tg_read", key);
+    match req.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => s.trim().parse().map(Some).map_err(|_| bad()),
+        Some(v) => v.as_i64().map(Some).ok_or_else(bad),
+    }
+}
+
+/// Лента чата или одно сообщение; `with_files` — вместе с файлами.
 pub(crate) fn op_read(b: &dyn Backend, pol: &Policy, req: &Value, now: i64) -> Value {
     let c = match resolve(b, req.get("chat").unwrap_or(&Value::Null)) {
         Ok(c) => c,
@@ -1685,11 +1775,37 @@ pub(crate) fn op_read(b: &dyn Backend, pol: &Policy, req: &Value, now: i64) -> V
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    match b.history(c.id, limit, since) {
+    let (one, before) = match (message_id_of(req, "message_id"), message_id_of(req, "before")) {
+        (Ok(a), Ok(b)) => (a, b.unwrap_or(0)),
+        (Err(e), _) | (_, Err(e)) => return fail(e),
+    };
+    let got = match one {
+        Some(id) => b.message(c.id, id).map(|m| vec![m]),
+        None => b.history(c.id, limit, since, before),
+    };
+    match got {
         Ok(msgs) => {
             // Только чат и счёт: тела переписки в журнал не пишем.
-            (pol.log)("tg_read", &pol.target(&c), true, &crate::f2!("сообщений: {}", "messages: {}", msgs.len()));
-            json!({"ok": true, "chat": pol.chat_json(&c), "messages": msgs.iter().map(Msg::json).collect::<Vec<_>>()})
+            let mut detail = crate::f2!("сообщений: {}", "messages: {}", msgs.len());
+            let mut out = json!({"ok": true, "chat": pol.chat_json(&c), "messages": msgs.iter().map(Msg::json).collect::<Vec<_>>()});
+            // Лента длиннее одного ответа: чем листать дальше назад. Пустой
+            // ответ — дальше ничего нет.
+            if let (None, Some(first)) = (one, msgs.first()) {
+                out["next_before"] = json!(first.id);
+            }
+            if req.get("with_files").and_then(Value::as_bool) == Some(true) {
+                use base64::Engine;
+                let b64 = base64::engine::general_purpose::STANDARD;
+                let list: Vec<TgFile> = msgs.iter().filter_map(|m| m.file.clone()).collect();
+                let f = crate::tg_files::collect(&list, &|x| b.fetch(x));
+                // Файлы ушли агенту — журнал называет каждый, как у почты.
+                detail.push_str(&format!("; {} {}", t2("файлы агенту:", "files to the agent:"),
+                    if f.got.is_empty() { t2("нет", "none").to_string() } else { crate::mail::files_words(&f.got, 240, false) }));
+                out["files"] = f.got.iter().map(|p| json!({"name": p.name, "data_b64": b64.encode(&p.bytes)})).collect();
+                out["files_skipped"] = json!(f.skipped);
+            }
+            (pol.log)("tg_read", &pol.target(&c), true, &detail);
+            out
         }
         Err(e) => {
             (pol.log)("tg_read", &pol.target(&c), false, &e);
@@ -1700,8 +1816,12 @@ pub(crate) fn op_read(b: &dyn Backend, pol: &Policy, req: &Value, now: i64) -> V
 
 pub(crate) fn op_send(b: &dyn Backend, pol: &Policy, req: &Value) -> Value {
     let text = req.get("text").and_then(Value::as_str).unwrap_or("");
-    if text.trim().is_empty() {
-        return fail(t2("нужен text — что отправить", "text is required — what to send"));
+    let files = match crate::mail::files_of(req) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    if text.trim().is_empty() && files.is_empty() {
+        return fail(t2("нужен text или attach_paths — что отправить", "text or attach_paths is required — what to send"));
     }
     if text.chars().count() > 4096 {
         return fail(t2("сообщение длиннее 4096 знаков — Telegram его не примет", "the message is over 4096 characters — Telegram will not accept it"));
@@ -1710,19 +1830,31 @@ pub(crate) fn op_send(b: &dyn Backend, pol: &Policy, req: &Value) -> Value {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
-    let short = preview(text, 80);
+    let short = match (files.is_empty(), text.trim().is_empty()) {
+        (true, _) => preview(text, 80),
+        (_, true) => crate::tg_files::ask_words(&files),
+        _ => format!("{} · {}", crate::tg_files::ask_words(&files), preview(text, 80)),
+    };
     if let Err(e) = pol.allows(&c) {
         (pol.log)("tg_send", &pol.target(&c), false, &crate::f2!("отказ: {}", "denied: {}", e));
         return fail(e);
     }
+    let body = match (files.is_empty(), text.trim().is_empty()) {
+        (true, _) => preview(text, 400),
+        (_, true) => crate::tg_files::ask_words(&files),
+        _ => format!("{}\n\n{}", crate::tg_files::ask_words(&files), preview(text, 300)),
+    };
     let ask = if pol.label.is_empty() {
-        crate::f2!("Отправить в Telegram «{}»:\n{}", "Send to Telegram “{}”:\n{}", c.title, preview(text, 400))
+        crate::f2!("Отправить в Telegram «{}»:\n{}", "Send to Telegram “{}”:\n{}", c.title, body)
     } else {
-        crate::f2!("Отправить в Telegram «{}» ({}):\n{}", "Send to Telegram “{}” ({}):\n{}", c.title, pol.label, preview(text, 400))
+        crate::f2!("Отправить в Telegram «{}» ({}):\n{}", "Send to Telegram “{}” ({}):\n{}", c.title, pol.label, body)
     };
     if !(pol.confirm)(&ask) {
         (pol.log)("tg_send", &pol.target(&c), false, &crate::f2!("владелец не подтвердил: {}", "the owner did not confirm: {}", short));
         return fail(t2("владелец не подтвердил отправку", "the owner did not confirm sending"));
+    }
+    if !files.is_empty() {
+        return send_files(b, pol, &c, text, &files, &short);
     }
     match b.send(c.id, text) {
         Ok(id) => {
@@ -1734,6 +1866,42 @@ pub(crate) fn op_send(b: &dyn Backend, pol: &Policy, req: &Value) -> Value {
             fail(e)
         }
     }
+}
+
+/// Файлы — по одному сообщению на файл; текст — подписью к первому, а
+/// длинный — отдельным сообщением перед ними. Оборвалось посередине —
+/// называем, что уже ушло: повторить надо только остаток.
+fn send_files(b: &dyn Backend, pol: &Policy, c: &Chat, text: &str, files: &[crate::mail::FilePart], short: &str) -> Value {
+    let mut caption = text.trim();
+    let mut ids: Vec<i64> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
+    let stop = |gone: &[String], e: String| {
+        let e = if gone.is_empty() { e } else {
+            crate::f2!("{} · уже ушло: {}", "{} · already sent: {}", e, gone.join(", "))
+        };
+        (pol.log)("tg_send", &pol.target(c), false, &format!("{short} — {e}"));
+        fail(e)
+    };
+    if !crate::tg_files::fits_caption(caption) {
+        match b.send(c.id, text) {
+            Ok(id) => ids.push(id),
+            Err(e) => return stop(&gone, e),
+        }
+        gone.push(t2("текст", "the text").into());
+        caption = "";
+    }
+    for (i, f) in files.iter().enumerate() {
+        let name = crate::mcp::safe_file_name(&f.name, i + 1);
+        let sent = crate::share_send::TmpFile::write_as(&crate::daemon::dir(), &name, &f.bytes)
+            .and_then(|(_guard, path)| b.send_file(c.id, &path, if i == 0 { caption } else { "" }));
+        match sent {
+            Ok(id) => ids.push(id),
+            Err(e) => return stop(&gone, format!("{} — {e}", f.name)),
+        }
+        gone.push(f.name.clone());
+    }
+    (pol.log)("tg_send", &pol.target(c), true, short);
+    json!({"ok": true, "chat": pol.chat_json(c), "message_ids": ids, "files": files.len()})
 }
 
 // ───────────────────────── входы из службы (mcp_op) ─────────────────────────
@@ -2069,9 +2237,26 @@ mod tests {
         fn chat(&self, id: i64) -> Result<Chat, String> {
             self.chats.iter().find(|c| c.id == id).cloned().ok_or_else(|| "нет".to_string())
         }
-        fn history(&self, chat: i64, limit: usize, _since: i64) -> Result<Vec<Msg>, String> {
-            Ok((0..limit.min(3) as i64).map(|i| Msg { id: i, date: i, from: "x".into(), out: false,
-                text: format!("секрет-{chat}-{i}") }).collect())
+        fn history(&self, chat: i64, limit: usize, _since: i64, before: i64) -> Result<Vec<Msg>, String> {
+            let end = if before > 0 { before.min(3) } else { limit.min(3) as i64 };
+            Ok(((end - limit as i64).max(0)..end).map(|i| Msg { id: i, date: i, from: "x".into(), out: false,
+                text: format!("секрет-{chat}-{i}"),
+                file: (i == 1).then(|| TgFile { name: "договор.pdf".into(), size: 5, handle: "7".into(), locked: false }) }).collect())
+        }
+        fn message(&self, chat: i64, id: i64) -> Result<Msg, String> {
+            self.history(chat, 3, 0, 0)?.into_iter().find(|m| m.id == id).ok_or_else(|| no_message(id))
+        }
+        fn fetch(&self, f: &TgFile) -> Result<Vec<u8>, String> {
+            Ok(format!("файл {}", f.handle).into_bytes())
+        }
+        fn send_file(&self, chat: i64, path: &Path, caption: &str) -> Result<i64, String> {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if name.contains("сбой") {
+                return Err("обрыв".into());
+            }
+            let body = std::fs::read_to_string(path).unwrap();
+            self.sent.borrow_mut().push((chat, format!("{name}={body}|{caption}")));
+            Ok(100 + self.sent.borrow().len() as i64)
         }
         fn send(&self, chat: i64, text: &str) -> Result<i64, String> {
             self.sent.borrow_mut().push((chat, text.into()));
@@ -2146,6 +2331,23 @@ mod tests {
     }
 
     #[test]
+    fn lenta_listaetsya_nazad() {
+        let b = Fake::new();
+        let read = |req: Value| run(&["2"], true, |p| op_read(&b, p, &req, 0)).0;
+        let ids = |v: &Value| v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect::<Vec<_>>();
+        let v = read(json!({"chat": 2, "limit": 3}));
+        assert_eq!((ids(&v), v["next_before"].as_i64()), (vec![0, 1, 2], Some(0)));
+        // Следующая порция — строго раньше названного; id можно и строкой.
+        let v = read(json!({"chat": 2, "limit": 1, "before": "2"}));
+        assert_eq!((ids(&v), v["next_before"].as_i64()), (vec![1], Some(1)));
+        // Одно сообщение по id — листать нечего.
+        assert!(read(json!({"chat": 2, "message_id": 1})).get("next_before").is_none());
+        // Мусор вместо номера — отказ, а не лента с начала.
+        let v = read(json!({"chat": 2, "before": "вчера"}));
+        assert!(v["ok"] == false && v["error"].as_str().unwrap().contains("before"), "{v}");
+    }
+
+    #[test]
     fn otpravka_tolko_s_podtverzhdeniem_vladeltsa() {
         let b = Fake::new();
         let long = format!("{}ХВОСТ", "а".repeat(100));
@@ -2166,6 +2368,70 @@ mod tests {
         assert!(!detail.contains("ХВОСТ"));
         let (v, _, asked) = run(&["1"], true, |p| op_send(&b, p, &json!({"chat": 1, "text": "  "})));
         assert_eq!((v["ok"].as_bool(), asked), (Some(false), 0));
+    }
+
+    #[test]
+    fn fayly_chata_agentu() {
+        let b = Fake::new();
+        // Без просьбы — только имя и размер; внутренний id наружу не идёт.
+        let (v, log, _) = run(&["2"], true, |p| op_read(&b, p, &json!({"chat": 2}), 0));
+        assert_eq!(v["messages"][1]["file"], json!({"name": "договор.pdf", "size": 5}));
+        assert!(v.get("files").is_none() && !log[0].3.contains("договор"));
+        // С просьбой — байты, и журнал называет файл.
+        let (v, log, _) = run(&["2"], true, |p| op_read(&b, p, &json!({"chat": 2, "with_files": true}), 0));
+        assert_eq!(v["files"].as_array().unwrap().len(), 1);
+        assert!(log[0].3.contains("договор.pdf"), "{}", log[0].3);
+        // Одно сообщение — id числом и строкой; чужого и кривого нет.
+        for id in [json!(1), json!("1")] {
+            let (v, _, _) = run(&["2"], true, |p| op_read(&b, p, &json!({"chat": 2, "message_id": id}), 0));
+            assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        }
+        let (v, _, _) = run(&["2"], true, |p| op_read(&b, p, &json!({"chat": 2, "message_id": 77}), 0));
+        assert!(v["error"].as_str().unwrap().contains("77"));
+        let (v, _, _) = run(&["2"], true, |p| op_read(&b, p, &json!({"chat": 2, "message_id": "x"}), 0));
+        assert_eq!(v["ok"], false);
+        // Чат не выдан — файла нет.
+        let (v, _, _) = run(&["2"], true, |p| op_read(&b, p, &json!({"chat": 1, "message_id": 1, "with_files": true}), 0));
+        assert!(v["ok"] == false && v.get("files").is_none());
+    }
+
+    #[test]
+    fn fayly_ot_agenta_s_podtverzhdeniem() {
+        use base64::Engine;
+        let f = |n: &str| json!({"name": n, "data_b64": base64::engine::general_purpose::STANDARD.encode(n)});
+        let b = Fake::new();
+        let asked = RefCell::new(String::new());
+        let go = |req: Value, yes: bool| {
+            let gate = |_: &str| Ok(());
+            let confirm = |t: &str| { *asked.borrow_mut() = t.to_string(); yes };
+            let log: Log = RefCell::new(vec![]);
+            let logf = |ev: &str, t: &str, ok: bool, d: &str| log.borrow_mut().push((ev.into(), t.into(), ok, d.into()));
+            let v = op_send(&b, &Policy { gate: &gate, confirm: &confirm, log: &logf, acct: "main", bare: true, label: "" }, &req);
+            (v, log.into_inner())
+        };
+        let (v, _) = go(json!({"chat": 1, "attachments": [f("a.pdf")]}), false);
+        assert!(v["ok"] == false && b.sent.borrow().is_empty());
+        assert!(asked.borrow().contains("a.pdf (5 Б)"), "{}", asked.borrow());
+        // Два файла: подпись — у первого, имена — как у исходных.
+        let (v, log) = go(json!({"chat": 1, "text": "держи", "attachments": [f("a.pdf"), f("б.txt")]}), true);
+        assert_eq!((v["ok"].as_bool(), v["files"].as_u64()), (Some(true), Some(2)));
+        let got: Vec<String> = b.sent.borrow().iter().map(|x| x.1.clone()).collect();
+        assert_eq!(got, ["a.pdf=a.pdf|держи", "б.txt=б.txt|"]);
+        assert!(log[0].2 && log[0].3.contains("б.txt"));
+        // Длинный текст — отдельным сообщением до файлов.
+        b.sent.borrow_mut().clear();
+        go(json!({"chat": 1, "text": "я".repeat(1025), "attachments": [f("a.pdf")]}), true);
+        assert_eq!(b.sent.borrow().len(), 2);
+        assert_eq!(b.sent.borrow()[1].1, "a.pdf=a.pdf|");
+        // Обрыв на втором — сказано, что первый уже ушёл.
+        let (v, log) = go(json!({"chat": 1, "attachments": [f("a.pdf"), f("сбой.txt")]}), true);
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("сбой.txt") && e.contains("уже ушло: a.pdf"), "{e}");
+        assert!(!log[0].2);
+        // Имя-путь не уводит из временной папки.
+        b.sent.borrow_mut().clear();
+        go(json!({"chat": 1, "attachments": [f("..")]}), true);
+        assert!(b.sent.borrow()[0].1.starts_with("вложение-1="), "{:?}", b.sent.borrow());
     }
 
     #[test]

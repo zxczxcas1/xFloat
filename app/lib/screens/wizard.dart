@@ -72,9 +72,12 @@ class _WizardState extends State<_Wizard> {
   String? _error;
 
   Future<void> _onPin(List<int> digits) async {
+    final token = widget.model.status.isToken;
+    final minLen = token ? rtPinMin : 6;
+    final lenErr = token ? tr('e_pin_len_rt') : tr('e_pin_len');
     if (_step == _Step.cur) {
-      if (digits.length < 6) {
-        setState(() => _error = tr('e_pin_len'));
+      if (digits.length < minLen) {
+        setState(() => _error = lenErr);
         return;
       }
       _cur = digits;
@@ -85,8 +88,8 @@ class _WizardState extends State<_Wizard> {
       return;
     }
     if (_step == _Step.pin1) {
-      if (digits.length < 6) {
-        setState(() => _error = tr('e_pin_len'));
+      if (digits.length < minLen) {
+        setState(() => _error = lenErr);
         return;
       }
       _first = digits;
@@ -189,7 +192,7 @@ class _WizardState extends State<_Wizard> {
                 : tr('wz_cur_yk')
           )
         : first
-            ? (tr('setup_pin1'), tr('setup_pin1_s'))
+            ? (tr('setup_pin1'), tr(token ? 'setup_pin1_s_rt' : 'setup_pin1_s'))
             : (tr('setup_pin2'), tr('setup_pin2_s'));
 
     return Column(mainAxisSize: MainAxisSize.min, children: [
@@ -213,8 +216,8 @@ class _WizardState extends State<_Wizard> {
         // Нынешний код токена может быть любой длины (заводской — восемь
         // цифр), поэтому здесь ввод переменной длины. Новый PIN задаём
         // мы, и он ровно шестизначный.
-        length: token && cur ? 12 : 6,
-        minLength: token && cur ? 6 : null,
+        length: token ? (cur ? rtPinCurMax : rtPinNewMax) : 6,
+        minLength: token ? rtPinMin : null,
         error: _error != null,
         onComplete: _onPin,
       ),

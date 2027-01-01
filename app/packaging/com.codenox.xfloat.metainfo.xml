@@ -97,6 +97,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.64" date="2027-01-01">
+      <description>
+        <p>AI agents use plain ssh on the servers you granted without a touch every time; one-click "Full access"; access survives a restart of Claude; agents read mail attachments and Telegram files; Secrets and Keys screens are compact lists.</p>
+      </description>
+    </release>
+    <release version="0.4.63" date="2026-12-22">
+      <description>
+        <p>Rutoken works on Windows; the token PIN is 4 to 8 digits; Windows keeps a single window instead of piling up copies in the tray; the expanded playbook card no longer fails to draw.</p>
+      </description>
+    </release>
     <release version="0.4.62" date="2026-12-19">
       <description>
         <p>Several AI edits of one record in one batch are all saved; Firefox gets the signed extension offer even when its version is unknown; the xFloat helper is named properly in trusted programs.</p>

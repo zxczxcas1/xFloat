@@ -25,6 +25,10 @@ pub struct KeyEntry {
     /// Срок из опции `expiry-time` (временная выдача), если стоит:
     /// «YYYYMMDDHHMMSSZ». Пусто — бессрочный ключ.
     pub expiry: String,
+    /// Строка `cert-authority`: не сам ключ, а «принимать пропуска,
+    /// подписанные этим ключом» (pass.rs). У нашего ключа таких строк на
+    /// сервере две — ключ и пропуск; в списке они должны различаться.
+    pub pass: bool,
 }
 
 /// Проверить срок временной выдачи: ровно 14 цифр и суффикс Z (UTC).
@@ -49,6 +53,18 @@ fn split_options(line: &str) -> (&str, &str) {
         }
     }
     ("", line)
+}
+
+/// Стоит ли среди опций `cert-authority` (регистр опций sshd не важен).
+fn is_ca(opts: &str) -> bool {
+    // Запятые внутри кавычек (principals="a,b", command="…") — не границы.
+    let mut quoted = false;
+    opts.split(|c: char| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        c == ',' && !quoted
+    }).any(|o| o.trim().eq_ignore_ascii_case("cert-authority"))
 }
 
 /// Достать срок из опций: expiry-time="…".
@@ -100,6 +116,7 @@ fn parse_entry(line: &str, ours: Option<&PublicKey>) -> KeyEntry {
             ours: ours.map(|o| o.key_data() == k.key_data()).unwrap_or(false),
             line: line.to_string(),
             expiry: expiry_of(opts),
+            pass: is_ca(opts),
         },
         // Неразборная строка — показываем честно, отзывать её можно.
         Err(_) => KeyEntry {
@@ -109,6 +126,7 @@ fn parse_entry(line: &str, ours: Option<&PublicKey>) -> KeyEntry {
             ours: false,
             line: line.to_string(),
             expiry: expiry_of(opts),
+            pass: is_ca(opts),
         },
     }
 }
@@ -302,6 +320,17 @@ pub fn grant(
     Ok(fp)
 }
 
+/// Какие строки снять: по точной строке — её одну; по отпечатку — все
+/// строки с этим ключом. Ключ, снятый с сервера, не должен остаться там
+/// строкой пропуска (`cert-authority`): «у этого ключа здесь больше нет
+/// доступа» — значит, ни в каком виде.
+fn revoke_lines<'a>(entries: &'a [KeyEntry], selector: &str) -> Vec<&'a str> {
+    if let Some(e) = entries.iter().find(|e| e.line == selector) {
+        return vec![e.line.as_str()];
+    }
+    entries.iter().filter(|e| !e.fingerprint.is_empty() && e.fingerprint == selector).map(|e| e.line.as_str()).collect()
+}
+
 /// Отозвать ключ по отпечатку (или полной строке для неразборных).
 /// Перед удалением — проверка входа новой сессией: не запрёмся.
 /// Свой ключ удаляется только с force: после этого этим агентом не войти.
@@ -318,13 +347,15 @@ pub fn revoke(
     password: Option<&str>,
 ) -> Result<()> {
     let entries = list(t, login, password)?;
-    let entry = entries
-        .iter()
-        .find(|e| e.fingerprint == fingerprint || e.line == fingerprint)
-        .context(t2("такого ключа на сервере нет", "there is no such key on the server"))?;
+    let lines = revoke_lines(&entries, fingerprint);
+    if lines.is_empty() {
+        bail!("{}", t2("такого ключа на сервере нет", "there is no such key on the server"));
+    }
     // «Свой» имеет смысл только в СВОЁМ authorized_keys: ключ агента в
-    // чужом аккаунте — обычная выдача, убирать её можно без force.
-    let own = entry.ours && login.filter(|l| !l.is_empty() && *l != t.user).is_none();
+    // чужом аккаунте — обычная выдача, убирать её можно без force. Строка
+    // пропуска — не вход: без неё этим ключом войти по-прежнему можно.
+    let own = entries.iter().any(|e| e.ours && !e.pass && lines.contains(&e.line.as_str()))
+        && login.filter(|l| !l.is_empty() && *l != t.user).is_none();
     if own && !force_own {
         bail!(
             "{}", t2("это ключ ЭТОГО агента — после удаления вход этим ключом пропадёт; \
@@ -348,12 +379,16 @@ pub fn revoke(
         "{hpref}cp \"$h/.ssh/authorized_keys\" \"$h/.ssh/authorized_keys.bak-agent\" && \
          (grep -vxF {} \"$h/.ssh/authorized_keys.bak-agent\" || true) > \"$h/.ssh/authorized_keys\" && \
          chmod 600 \"$h/.ssh/authorized_keys\"",
-        sq(&entry.line)
+        lines.iter().map(|l| format!("-e {}", sq(l))).collect::<Vec<_>>().join(" ")
     );
     if named.is_some() {
         run_root(t, password, &inner)?;
     } else {
         run_with_key(t, &inner)?;
+    }
+
+    if entries.iter().any(|e| e.ours && lines.contains(&e.line.as_str())) {
+        crate::daemon::pass_skip(&crate::pass::principal(named.unwrap_or(&t.user), &t.host, t.port), true);
     }
 
     if own && !force_own {
@@ -370,6 +405,38 @@ pub fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Строка пропуска (cert-authority) — тот же ключ, но не ключ: в
+    /// списке она помечена, отпечаток и «наш» — по ключевой части.
+    #[test]
+    fn stroka_propuska_otlichaetsya_ot_klyucha() {
+        let k = ssh_key::PrivateKey::random(&mut rand::thread_rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let line = k.public_key().to_openssh().unwrap();
+        let ours = PublicKey::from_openssh(&line).unwrap();
+        let plain = parse_entry(&line, Some(&ours));
+        assert!(plain.ours && !plain.pass);
+        let ca = parse_entry(&crate::pass::ca_line(&line, "xf-0a1b"), Some(&ours));
+        assert!(ca.ours && ca.pass);
+        assert_eq!(ca.fingerprint, plain.fingerprint);
+        // Среди других опций и в другом регистре.
+        let mixed = parse_entry(&format!("no-pty,Cert-Authority,expiry-time=\"20270101000000Z\" {line}"), None);
+        assert!(mixed.pass && !mixed.ours);
+        assert_eq!(mixed.expiry, "20270101000000Z");
+        // Слово внутри чужой опции — не пропуск.
+        assert!(!parse_entry(&format!("command=\"cert-authority\" {line}"), None).pass);
+        assert!(!parse_entry(&format!("command=\"a,cert-authority,b\" {line}"), None).pass);
+        assert!(parse_entry(&format!("principals=\"a,b\",cert-authority {line}"), None).pass);
+
+        // Отзыв по отпечатку снимает ключ целиком — и строку пропуска;
+        // по точной строке — только её.
+        let (fp, ca_text, plain_text) = (plain.fingerprint.clone(), ca.line.clone(), plain.line.clone());
+        let other = ssh_key::PrivateKey::random(&mut rand::thread_rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let stranger = parse_entry(&other.public_key().to_openssh().unwrap(), None);
+        let all = vec![plain, stranger, ca];
+        assert_eq!(revoke_lines(&all, &fp), [plain_text.as_str(), ca_text.as_str()]);
+        assert_eq!(revoke_lines(&all, &ca_text), [ca_text.as_str()]);
+        assert!(revoke_lines(&all, "SHA256:none").is_empty());
+    }
 
     #[test]
     fn login_otseivaet_musor() {

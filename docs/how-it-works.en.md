@@ -329,7 +329,6 @@ secret is **used** inside xFloat, and only the result goes out.
 | Tool | What it does |
 |---|---|
 | `xfloat_ssh` | a command on a server: the service logs in (with the record's key or password), the agent sees the output |
-| `xfloat_connect` | opens a persistent SSH connection and gives the agent a host name for plain `ssh`, `scp`, `rsync`, `git`. One login, then no touches. Revocation or the end of the term closes the connection. Not on Windows |
 | `xfloat_run` | a local command with secrets in environment variables; the values are removed from the output |
 | `xfloat_reveal` | shows a value — only if the owner allowed showing, and each time with PIN and touch |
 | `xfloat_tg_*`, `xfloat_mail_*`, `xfloat_gmail` and others | Telegram, mail, Google — as separate grants |
@@ -461,9 +460,8 @@ flowchart LR
 - **Where updates come from.** Public releases on GitHub
   (`github.com/zxczxcas1/xFloat`), read without any token: the service
   never sends a token to GitHub (`update.rs`). A private release server
-  can be used instead; then a **read-only** token is put into the package
-  at build time (file `update-token`) or taken from the Vault record
-  `update-bot`.
+  can be used instead; then a **read-only** token is taken from the Vault
+  record `update-bot`. The packages themselves contain no tokens.
 - The site xfloat.code-nox.com serves only signed releases for download.
 
 ## Who can talk to the service

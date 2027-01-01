@@ -278,6 +278,21 @@ pub fn said(ev: &str) -> Option<&'static str> {
     phrase(ev).map(|(done, _)| done)
 }
 
+/// То же для ленты журнала, с учётом исхода. У неудачи — что пытались
+/// сделать («Открыть Vault», «Синхронизировать»): итог лента допишет
+/// словом («ОШИБКА», «ОТКАЗ»). Раньше неудача читалась как «Vault открыт
+/// — ОТКАЗ». События, которые сами по себе плохая новость (`always`),
+/// называются как есть.
+pub fn said_of(ev: &str, ok: bool) -> Option<String> {
+    let (done, tried) = phrase(ev)?;
+    if ok || always(ev).is_some() {
+        return Some(done.to_string());
+    }
+    let mut rest = tried.chars();
+    let first = rest.next()?;
+    Some(first.to_uppercase().collect::<String>() + rest.as_str())
+}
+
 fn phrase(ev: &str) -> Option<(&'static str, &'static str)> {
     Some(match ev {
         "unlock" => (t2("Vault открыт", "Vault unlocked"), t2("открыть Vault", "unlock the vault")),
@@ -434,6 +449,8 @@ fn render(e: &Entry) -> String {
         };
     }
     let head = match (phrase(&e.ev), e.ok) {
+        // Не «⚠ Не удалось»: xFloat не подвёл и не отказал.
+        _ if agent_cmd_error(e) => t2("Команда ИИ завершилась с ошибкой", "An AI command ended with an error").to_string(),
         (Some((done, _)), true) => {
             let sign = icon(&e.ev);
             if sign.is_empty() { done.to_string() } else { format!("{sign} {done}") }
@@ -460,15 +477,16 @@ pub fn notify_event(e: &Entry) {
     }
     let Some(cfg) = load() else { return };
     let mode = cfg.notify.as_str();
+    let failed = !e.ok && !agent_cmd_error(e);
     let pass = match mode {
         "all" => true,
-        "crit" => notable(&e.ev) || !e.ok,
+        "crit" => notable(&e.ev) || failed,
         "min" => matches!(e.ev.as_str(), "playbook" | "playbook_update") || must_tell(&e.ev),
         // Свой набор семей. Отказ проходит ВСЕГДА, какие бы галочки ни
         // стояли: настройка отвечает на вопрос «о чём рассказывать», а
         // не «о чём молчать, когда не вышло». Молча проглоченная неудача
         // — это ровно та тишина, ради которой второй канал и заводили.
-        "custom" => !e.ok || must_tell(&e.ev) || cfg.families.iter().any(|f| f == family(&e.ev)),
+        "custom" => failed || must_tell(&e.ev) || cfg.families.iter().any(|f| f == family(&e.ev)),
         _ => false,
     };
     if !pass {
@@ -477,7 +495,7 @@ pub fn notify_event(e: &Entry) {
     let Some(tok) = token() else { return };
     let text = render(e);
     let chat = cfg.chat_id.clone();
-    let ring = alarm(&e.ev, e.ok);
+    let ring = alarm(&e.ev, !failed);
     std::thread::spawn(move || {
         let r = if ring {
             send(&tok, &chat, &text)
@@ -488,6 +506,12 @@ pub fn notify_event(e: &Entry) {
             eprintln!("telegram: не отправилось: {err}");
         }
     });
+}
+
+/// Действие агента, где xFloat своё сделал, а не вышло у команды или
+/// сервера (`ai_use` с итогом `err`, см. `audit::outcome`).
+fn agent_cmd_error(e: &Entry) -> bool {
+    e.ev == "ai_use" && crate::audit::outcome(e) == "err"
 }
 
 /// Не повторять историю дважды.
@@ -1333,7 +1357,7 @@ mod tests {
     /// строка вместо идентификатора события.
     #[test]
     fn render_is_human_and_valueless() {
-        let e = Entry { ts: 1, ev: "copy".into(), target: "bank.example".into(),
+        let e = Entry { res: String::new(), ts: 1, ev: "copy".into(), target: "bank.example".into(),
                         client: "app".into(), how: String::new(), detail: String::new(), ok: true };
         let s = render(&e);
         assert!(s.contains("bank.example"), "{s}");
@@ -1348,7 +1372,7 @@ mod tests {
     /// уведомление молча пропадёт.
     #[test]
     fn record_name_cannot_break_markup() {
-        let e = Entry { ts: 1, ev: "copy".into(), target: "<b>чужое</b> & Co".into(),
+        let e = Entry { res: String::new(), ts: 1, ev: "copy".into(), target: "<b>чужое</b> & Co".into(),
                         client: String::new(), how: String::new(), detail: String::new(), ok: true };
         let s = render(&e);
         assert!(s.contains("&lt;b&gt;"), "{s}");
@@ -1361,7 +1385,7 @@ mod tests {
     /// напечатать человеку бессмыслицу про неудавшееся отклонение.
     #[test]
     fn decline_is_never_flipped() {
-        let e = Entry { ts: 1, ev: "declined".into(), target: "bank.example".into(),
+        let e = Entry { res: String::new(), ts: 1, ev: "declined".into(), target: "bank.example".into(),
                         client: String::new(), how: "channel".into(), ok: false, detail: String::new() };
         let s = render(&e);
         assert!(s.contains("Выдача отклонена"), "{s}");
@@ -1431,22 +1455,22 @@ mod tests {
         mark_answered("биржа.пример, касса.пример");
         let at = now_secs();
         for n in ["биржа.пример", "касса.пример"] {
-            let e = Entry { ev: "tier_down".into(), target: n.into(), ok: true,
+            let e = Entry { res: String::new(), ev: "tier_down".into(), target: n.into(), ok: true,
                             ts: at, client: String::new(), how: String::new(), detail: String::new() };
             assert!(echo_of_answer(&e), "эхо по «{n}» обязано погаснуть");
         }
-        let other = Entry { ev: "tier_down".into(), target: "чужая.запись".into(),
+        let other = Entry { res: String::new(), ev: "tier_down".into(), target: "чужая.запись".into(),
                             ok: true, ts: at, client: String::new(), how: String::new(), detail: String::new() };
         assert!(!echo_of_answer(&other), "чужое событие гасить нечем");
 
         // «Зонтик» операции приходит БЕЗ имени — и тоже эхо.
-        let umbrella = Entry { ev: "edit_batch".into(), target: String::new(),
+        let umbrella = Entry { res: String::new(), ev: "edit_batch".into(), target: String::new(),
                                ok: true, ts: at, client: String::new(), how: String::new(), detail: String::new() };
         assert!(echo_of_answer(&umbrella),
                 "«Правки сохранены» — вторая новость об одном и том же");
 
         // А спустя срок — уже самостоятельное событие, гасить нечего.
-        let later = Entry { ev: "edit_batch".into(), target: String::new(),
+        let later = Entry { res: String::new(), ev: "edit_batch".into(), target: String::new(),
                             ok: true, ts: at + 30, client: String::new(), how: String::new(), detail: String::new() };
         assert!(!echo_of_answer(&later), "через полминуты это уже своя новость");
     }
@@ -1455,7 +1479,7 @@ mod tests {
     /// не нужно, и неважно, подтвердили или отклонили.
     #[test]
     fn echo_after_any_answer_is_swallowed() {
-        let ev = |name: &str, ts: u64, ok: bool| Entry {
+        let ev = |name: &str, ts: u64, ok: bool| Entry { res: String::new(),
             ts, ev: "get".into(), target: name.into(),
             client: String::new(), how: String::new(), detail: String::new(), ok,
         };
@@ -1470,7 +1494,7 @@ mod tests {
     /// Само событие отказа рассказано переписанным вопросом.
     #[test]
     fn decline_event_never_notifies() {
-        let dec = Entry { ts: 1, ev: "declined".into(), target: "bank.example".into(),
+        let dec = Entry { res: String::new(), ts: 1, ev: "declined".into(), target: "bank.example".into(),
                           client: String::new(), how: String::new(), detail: String::new(), ok: false };
         assert!(echo_of_answer(&dec));
     }
@@ -1487,10 +1511,22 @@ mod tests {
         assert!(alarm("unlock", false), "не открылось — тревога");
     }
 
+    /// В ленте журнала неудача названа тем, что пытались сделать.
+    #[test]
+    fn neudacha_v_lente_nazvana_popytkoy() {
+        assert_eq!(said_of("unlock", true).as_deref(), said("unlock"));
+        let tried = said_of("unlock", false).unwrap();
+        assert_ne!(Some(tried.as_str()), said("unlock"), "«Vault открыт — ОТКАЗ» читалось наоборот");
+        assert!(tried.chars().next().unwrap().is_uppercase(), "{tried}");
+        // «Выдача отклонена» — сама по себе новость, её не переворачиваем.
+        assert_eq!(said_of("declined", false).as_deref(), said("declined"));
+        assert_eq!(said_of("нет такого события", false), None);
+    }
+
     /// Отказ читается по-русски, а не «Отказ: секрет скопирован».
     #[test]
     fn failure_reads_as_a_sentence() {
-        let bad = Entry { ts: 1, ev: "copy".into(), target: "bank.example".into(),
+        let bad = Entry { res: String::new(), ts: 1, ev: "copy".into(), target: "bank.example".into(),
                           client: String::new(), how: String::new(), detail: String::new(), ok: false };
         assert!(render(&bad).contains("Не удалось скопировать секрет"), "{}", render(&bad));
     }

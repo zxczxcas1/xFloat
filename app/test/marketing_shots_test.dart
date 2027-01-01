@@ -18,6 +18,7 @@
 // Запуск: `XFLOAT_SHOTS=1 flutter test test/marketing_shots_test.dart`
 // кладёт PNG в build/marketing/ (окно предельной ширины kMaxWidth×800 и 420×760, pixelRatio 2 — ровно как настоящее окно, без пустой полосы справа).
 // Без флага файл только проверяет, что экраны рисуются без переполнений.
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -33,8 +34,10 @@ import 'package:xfloat/i18n.dart';
 import 'package:xfloat/main.dart';
 import 'package:xfloat/models.dart';
 import 'package:xfloat/screens/set_pane.dart' show setPanePage;
+import 'package:xfloat/screens/pw_change.dart' show pwChangeSheet;
 import 'package:xfloat/screens/record_form.dart' show openRecordForm;
 import 'package:xfloat/widgets/kit.dart' show openCard, recCardKey;
+import 'package:xfloat/widgets/ui.dart' show Sw;
 import 'package:xfloat/tabs.dart';
 import 'package:xfloat/theme.dart';
 
@@ -51,6 +54,13 @@ int _ago({int days = 0, int hours = 0, int mins = 0}) =>
 String _l(String ru, String en) => uiLang == 'en' ? en : ru;
 
 final _changes = Platform.environment['XFLOAT_CHANGES'] == '1';
+
+/// Сцена текущего снимка (см. _Shot.scene): свои демо-данные только ей,
+/// остальные кадры их не видят. Ставится до первой отрисовки.
+var _scene = '';
+
+/// Запрос доступа от агента — отдаётся статусом только в сцене «ai».
+Map<String, dynamic>? _aiAsk;
 
 Map<String, dynamic> _acc(String id, String kind, String user, {String label = '', String tier = 'norm',
         int changeBy = 0, List<String> used = const [], String check = '', String note = '',
@@ -92,6 +102,50 @@ List<Map<String, dynamic>> _changeRecords() => [
         ],
       },
     ];
+
+/// Сцена «токены»: ещё один сервис с живым токеном — чтобы рядом стояли
+/// все три состояния: работает, не работает, не проверялся.
+List<Map<String, dynamic>> _tokenRecords() => [
+      if (!_changes) ..._changeRecords(),
+      {
+        ..._rec(_l('Рассылки', 'Mailing service'), 'web', 'norm', _ownerMail, _fWorkCode, ['pass', 'token'],
+            addr: 'https://mailer.example', desc: _l('письма с сайта', 'website mail'),
+            changed: _ago(days: 20), used: _ago(hours: 2)),
+        'primary': 'ml-web',
+        'creds': [
+          _acc('ml-web', 'web', _ownerMail),
+          _acc('ml-api', 'token', '', label: _l('Отправка писем сайта', 'Website mail sending'),
+              changeBy: _now() + 120 * 86400, checkable: true, check: 'ok',
+              used: [_l('сайт: .env MAILER_KEY', 'website: .env MAILER_KEY')]),
+        ],
+      },
+      {
+        ..._rec(_l('Реестр образов', 'Container registry'), 'web', 'norm', 'anna-dev', _fWorkCode, ['pass', 'token'],
+            addr: 'https://registry.example.com', desc: _l('образы сервисов', 'service images'),
+            changed: _ago(days: 15), used: _ago(hours: 5)),
+        'primary': 'rg-web',
+        'creds': [
+          _acc('rg-web', 'web', 'anna-dev'),
+          _acc('rg-push', 'token', 'ci', label: _l('Публикация из CI', 'Publishing from CI'),
+              changeBy: _now() + 75 * 86400, checkable: true, check: 'ok',
+              used: [_l('сервер сборки: секрет раннера', 'build server: runner secret')]),
+          _acc('rg-pull', 'token', 'deploy', label: _l('Чтение для серверов', 'Read access for servers'),
+              changeBy: _now() + 160 * 86400, checkable: true),
+        ],
+      },
+    ];
+
+/// Сцена «коллега»: у серверов — SSH-входы, на них и выдаётся личный доступ.
+Map<String, dynamic> _withSsh(Map<String, dynamic> r, String id, String user, String host) =>
+    _scene != 'colleague'
+        ? r
+        : {
+            ...r,
+            'primary': id,
+            'creds': [
+              {..._acc(id, 'ssh', user, auth: const ['ssh']), 'addr': host},
+            ],
+          };
 
 // ── демо-набор ────────────────────────────────────────────────────────
 
@@ -160,23 +214,23 @@ List<Map<String, dynamic>> _recordsJson() => [
       _rec(_l('Мобильный оператор', 'Mobile carrier'), 'biz', 'norm', _ownerLogin, _fPersonal, ['pass'],
           addr: 'https://my.mobile.example', desc: _l('тариф и счёт', 'plan and bills'),
           changed: _ago(days: 300), used: 0),
-      _rec(_recProxmox, 'srv', 'crit', 'root', _fHomeSrv, ['pass', 'ssh'],
+      _withSsh(_rec(_recProxmox, 'srv', 'crit', 'root', _fHomeSrv, ['pass', 'ssh'],
           addr: 'https://10.0.0.10:8006', desc: _l('гипервизор', 'hypervisor'),
-          changed: _ago(days: 60), used: 0, verified: _ago(days: 5)),
+          changed: _ago(days: 60), used: 0, verified: _ago(days: 5)), 'pve-ssh', 'root', '10.0.0.10'),
       _rec(_l('Роутер', 'Router'), 'net', 'norm', 'admin', _fHomeNet, ['pass'],
           addr: '10.0.0.1', desc: _l('шлюз и DHCP', 'gateway and DHCP'), changed: _ago(days: 210), used: 0),
-      _rec('NAS', 'srv', 'norm', 'anna', _fHomeSrv, ['pass', 'ssh'],
+      _withSsh(_rec('NAS', 'srv', 'norm', 'anna', _fHomeSrv, ['pass', 'ssh'],
           addr: '10.0.0.20', desc: _l('фото и бэкапы', 'photos and backups'),
-          changed: _ago(days: 33), used: 0, verified: _ago(days: 33)),
+          changed: _ago(days: 33), used: 0, verified: _ago(days: 33)), 'nas-ssh', 'anna', '10.0.0.20'),
       _rec(_l('VPN — офис', 'VPN — office'), 'net', 'crit', _l('a.smirnova', 'a.smith'), _fWorkOffice, ['pass', 'cert'],
           addr: 'vpn.example.com', desc: _l('удалённый доступ', 'remote access'),
           changed: _ago(days: 14), used: 0, verified: _ago(days: 14)),
       _rec(_l('Почта — $_ownerMail', 'Mail — $_ownerMail'), 'mail', 'norm', _ownerMail, _fPersonal,
           ['pass'], addr: 'mail.example.com', desc: _l('IMAP и SMTP', 'IMAP and SMTP'),
           changed: _ago(days: 70), used: 0),
-      _rec(_l('Сервер сборки', 'Build server'), 'srv', 'norm', 'deploy', _fWorkSrv, ['ssh'],
+      _withSsh(_rec(_l('Сервер сборки', 'Build server'), 'srv', 'norm', 'deploy', _fWorkSrv, ['ssh'],
           addr: '203.0.113.15', desc: _l('раннер CI', 'CI runner'), changed: _ago(days: 8), used: _ago(hours: 3),
-          verified: _ago(days: 2)),
+          verified: _ago(days: 2)), 'bs-ssh', 'deploy', '203.0.113.15'),
       _rec(_l('PostgreSQL — прод', 'PostgreSQL — prod'), 'db', 'crit', 'app_rw', _fWorkSrv, ['pass'],
           addr: '198.51.100.20:5432', desc: _l('основная база', 'main database'),
           changed: _ago(days: 45), used: 0),
@@ -188,9 +242,9 @@ List<Map<String, dynamic>> _recordsJson() => [
       _rec(_l('Таск-трекер', 'Issue tracker'), 'web', 'norm', _ownerMail, _fWorkCode, ['pass', 'passkey'],
           addr: 'https://tracker.example.com', desc: _l('задачи команды', 'team tasks'),
           changed: _ago(days: 3), used: _ago(hours: 1), passkey: true),
-      _rec(_l('Мониторинг', 'Monitoring'), 'srv', 'norm', 'admin', _fWorkSrv, ['pass', 'ssh'],
+      _withSsh(_rec(_l('Мониторинг', 'Monitoring'), 'srv', 'norm', 'admin', _fWorkSrv, ['pass', 'ssh'],
           addr: '192.0.2.44:2222', desc: _l('метрики и алерты', 'metrics and alerts'),
-          changed: _ago(days: 90)),
+          changed: _ago(days: 90)), 'mon-ssh', 'admin', '192.0.2.44:2222'),
       _rec('DNS API', 'web', 'norm', 'api', _fWorkSrv, ['token'],
           addr: 'https://api.example.net', desc: _l('токен для автоматизации', 'automation token'),
           changed: _ago(days: 150), used: 0),
@@ -198,6 +252,7 @@ List<Map<String, dynamic>> _recordsJson() => [
           desc: _l('токен Claude Code', 'Claude Code token'), changed: _ago(days: 10)),
         'service': true},
       if (_changes) ..._changeRecords(),
+      if (_scene == 'tokens') ..._tokenRecords(),
     ];
 
 Map<String, dynamic> _statusJson() => {
@@ -209,6 +264,7 @@ Map<String, dynamic> _statusJson() => {
       'presence': {'touch': true, 'touch_on': true, 'proof': 'touch', 'second_channel': true, 'totp': false},
       'wrap': {'curve': 'P-384', 'ceiling': 'P-384', 'bits': 384, 'at_ceiling': true},
       'sync': {'on': true, 'ok_at': _ago(mins: 4), 'unsent_secs': 0},
+      'ai_request': ?_aiAsk,
     };
 
 List<Map<String, dynamic>> _servers() {
@@ -402,6 +458,104 @@ Map<String, dynamic> _readiness() => {
       ],
     };
 
+// ── данные сцен 17–23 ─────────────────────────────────────────────────
+
+Map<String, dynamic> _aiAskJson() => {
+      'id': 7, 'agent': _agent, 'role': 'DevOps', 'at': _ago(mins: 1),
+      'reason': _l('выкатить новую версию сервиса на сервер сборки и проверить логи',
+          'roll out the new service version to the build server and check the logs'),
+      'peer': {'parent': 'claude', 'pid': 48213, 'cwd': '~/work/shop-api'},
+    };
+
+/// Смена пароля на Linux-сервере: служба узнала вид по входу.
+Map<String, dynamic> _pwBackends() => {
+      'ok': true,
+      'targets': [
+        {
+          'access': '', 'auto': 'linux',
+          'ways': {
+            'linux': {'ok': true, 'via': _l('по SSH admin@192.0.2.44:2222, через sudo',
+                'over SSH admin@192.0.2.44:2222, via sudo')},
+          },
+        },
+      ],
+    };
+
+/// «Показать изменения» у NAS: что сделает защита SSH, ничего не трогая.
+List<String> _hardenSteps() => [
+      _l('• вход паролем сейчас работает (закроется кнопкой «Отключить вход по паролю»)',
+          '• password login works now (the “Disable password login” button closes it)'),
+      _l('✓ вход по нашему ключу уже работает (id: anna)', '✓ login with our key already works (id: anna)'),
+    ];
+
+/// Плейбук защиты SSH с целью NAS — для кадра «Проверить» (сцена 24).
+Map<String, dynamic> _pbSsh() => {
+      'id': 'ssh-hardening',
+      'meta': {
+        'name': _l('Защита SSH', 'SSH hardening'),
+        'desc': _l('Root входит только по ключу, меньше попыток, короткое окно входа. '
+                'Конфиг проверяется до перезапуска sshd, автооткат через 10 минут.',
+            'Root signs in with a key only, fewer attempts, a short login window. '
+                'The config is checked before sshd restarts, auto-rollback in 10 minutes.'),
+        'targets': [
+          {'host': '10.0.0.20', 'user': 'anna', 'port': 22},
+        ],
+        'schedule': 'manual',
+      },
+    };
+
+/// Хвост холостого прогона (ansible --check --diff): что поменялось бы.
+String _pbTail() => [
+      'TASK [${_l('Бэкап sshd_config', 'Back up sshd_config')}] ***',
+      'changed: [10.0.0.20]',
+      'TASK [${_l('наш файл настроек sshd (00-xfloat.conf)', 'our sshd settings file (00-xfloat.conf)')}] ***',
+      '--- before: /etc/ssh/sshd_config.d/00-xfloat.conf',
+      '+++ after',
+      '+PermitRootLogin prohibit-password',
+      '+LoginGraceTime 30',
+      '+MaxAuthTries 4',
+      'changed: [10.0.0.20]',
+      'TASK [${_l('Автооткат конфига через 10 минут', 'Config auto-rollback in 10 minutes')}] ***',
+      'changed: [10.0.0.20]',
+      'TASK [${_l('Применить конфиг sshd (текущая сессия не рвётся)', 'Apply the sshd config (the current session stays)')}] ***',
+      'changed: [10.0.0.20]',
+      '',
+      'PLAY RECAP ***',
+      '10.0.0.20 : ok=8  changed=4  unreachable=0  failed=0  skipped=2',
+    ].join('\n');
+
+/// «Проверить доступ»: три сервера пускают, у двух записанное устарело.
+List<Map<String, dynamic>> _accessCheck() => [
+      for (final (host, user, port, verdict, key, pw) in const [
+        ('10.0.0.10', 'root', 22, 'ok', 'ok', 'closed'),
+        ('10.0.0.20', 'anna', 22, 'ok', 'ok', 'ok'),
+        ('203.0.113.15', 'deploy', 22, 'ok', 'ok', 'closed'),
+        ('10.0.0.1', 'admin', 22, 'pw_bad', 'none', 'bad'),
+        ('192.0.2.44', 'admin', 2222, 'key_bad', 'bad', 'ok'),
+      ])
+        {'host': host, 'user': user, 'port': port, 'verdict': verdict, 'key': key, 'password': pw,
+          'note': ''},
+    ];
+
+/// Коллега в «Людях»: ему уже передан сервер сборки.
+Map<String, dynamic> _people() => {
+      'ok': true,
+      'people': [
+        {'id': 'p-john', 'name': _colleague, 'position': _l('DevOps-инженер', 'DevOps engineer'),
+          'email': _l('ivan@example.com', 'john@example.com'), 'telegram': {'title': _colleague}},
+      ],
+      'shares': [
+        {'person': 'p-john', 'name': _colleague, 'ts': _ago(days: 2), 'status': 'sent',
+          'records': [_l('Сервер сборки', 'Build server')], 'file_kind': 'tg', 'phrase_kind': 'mail'},
+      ],
+    };
+
+/// Личный ключ коллеги уже стоит на сервере сборки.
+List<Map<String, dynamic>> _personGrants() => [
+      {'person': 'p-john', 'record': '${_l('Сервер сборки', 'Build server')}#bs-ssh',
+        'login': _l('ivan', 'john'), 'host': '203.0.113.15', 'port': 22},
+    ];
+
 /// Каких запросов демо-набор не знает — чтобы дописать, если экран
 /// попросит что-то новое (печатается в конце).
 final _unknown = <String>{};
@@ -424,9 +578,11 @@ Future<Map<String, dynamic>> _answer(Map<String, dynamic> req) async {
       return {
         'ok': true,
         'playbooks': [
-          {'id': 'ssh-hardening', 'meta': {'name': 'SSH'}},
-          {'id': 'firewall', 'meta': {'name': 'Firewall'}},
-          {'id': 'restic-backup', 'meta': {'name': 'Restic'}},
+          if (_scene == 'playbook') _pbSsh() else {'id': 'ssh-hardening', 'meta': {'name': 'SSH'}},
+          // Применены на NAS — видно в его карточке (сцена 19). Имена без
+          // перевода: список сценариев окно кэширует на весь прогон.
+          {'id': 'firewall', 'meta': {'name': 'UFW'}, 'applied': true, 'hosts': ['10.0.0.20']},
+          {'id': 'restic-backup', 'meta': {'name': 'Restic'}, 'applied': true, 'hosts': ['10.0.0.20']},
         ],
       };
     case 'access_registry':
@@ -446,9 +602,28 @@ Future<Map<String, dynamic>> _answer(Map<String, dynamic> req) async {
     case 'readiness':
       return _readiness();
     case 'people_list':
+      if (_scene == 'colleague') return _people();
       return {'ok': true, 'people': const [], 'shares': const []};
     case 'people_access':
+      if (_scene == 'colleague') return {'ok': true, 'grants': _personGrants()};
       return {'ok': true, 'grants': const []};
+    case 'access_check' when _scene == 'check':
+      return {'ok': true, 'results': _accessCheck()};
+    case 'pw_backend_info' when _scene == 'pw':
+      return _pwBackends();
+    case 'get' when _scene == 'preview':
+      // Пароль сервера для просмотра: выдуманный, в кадр не попадает.
+      return {'ok': true, 'value': 'demo-only'};
+    case 'harden_preview' when _scene == 'preview':
+      return {'ok': true, 'steps': _hardenSteps()};
+    case 'playbook_run' when _scene == 'playbook':
+      // Холостой прогон: сервер не тронут, в хвосте — что поменялось бы.
+      return {'ok': true, 'run_ok': true, 'tail': _pbTail()};
+    case 'ai_request_dismiss':
+      return {'ok': true};
+    case 'pw_change_server' when _scene == 'pw':
+      // Служба сменила пароль, вошла новым и только потом закрепила.
+      return {'ok': true, 'verified': true};
     case 'tg_chats':
       return {
         'ok': true,
@@ -598,8 +773,13 @@ class _Shot {
   final Future<void> Function(WidgetTester, _DemoModel)? then;
   /// Без «Избранного» — чтобы раскрытая карточка влезла в кадр.
   final bool favs;
+  /// Сцена со своими демо-данными (см. `_scene`); пусто — общий набор.
+  final String scene;
+  /// Уборка после снимка: вернуть то, что экран держит между сценами.
+  final Future<void> Function(WidgetTester, _DemoModel)? after;
   const _Shot(this.name, this.tab,
-      {this.narrow = false, this.theme = 'brass', this.then, this.favs = true});
+      {this.narrow = false, this.theme = 'brass', this.then, this.favs = true, this.scene = '',
+      this.after});
 }
 
 void main() {
@@ -702,6 +882,77 @@ void main() {
     const _Shot('14-secrets-narrow', Tabs.res, narrow: true),
     _Shot('15-record-narrow', Tabs.res, narrow: true, favs: false, then: openGithub),
     const _Shot('16-keys-narrow', Tabs.keys, narrow: true),
+    // Агент просит доступ: кто он, откуда (проверено службой) и зачем.
+    _Shot('17-ai-request', Tabs.access, scene: 'ai', then: (tester, m) async {
+      _aiAsk = _aiAskJson();
+      m.aiRequest = _aiAsk;
+      m.notifyListeners();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 600));
+    }),
+    // Смена пароля сервера в одно нажатие: новый проверен входом.
+    _Shot('18-pw-change', Tabs.rot, scene: 'pw', then: (tester, m) async {
+      final r = m.records.firstWhere((x) => x.name == _l('Мониторинг', 'Monitoring'));
+      unawaited(pwChangeSheet(navKey.currentContext!, m, r));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tapText(tester, tr('pw_srv_go'), contains: true);
+    }),
+    // «Показать изменения»: что сделает защита SSH, не трогая сервер.
+    _Shot('19-preview', Tabs.srv, scene: 'preview', then: (tester, m) async {
+      // Только «Дом»: раскрытая карточка NAS влезает в кадр целиком.
+      await tapText(tester, _l('Дом', 'Home'));
+      await tapText(tester, 'NAS');
+      final more = find.byTooltip(tr('srv_more'));
+      expect(more, findsWidgets);
+      await tester.tap(more.first, warnIfMissed: false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tapText(tester, tr('srv_preview'));
+    },
+        // Фильтр места живёт в панели между сценами — снимаем его.
+        after: (tester, m) => tapText(tester, _l('Дом', 'Home'))),
+    // «Проверить доступ»: кого пускает записанное, а кого уже нет.
+    _Shot('20-check-access', Tabs.srv, scene: 'check',
+        then: (tester, m) => tapText(tester, tr('srv_access_check'), contains: true)),
+    // Здоровье паролей: слабые, повторы, утечки, давно не менялись.
+    _Shot('21-health', Tabs.res, favs: false, scene: 'health', then: (tester, m) async {
+      m.pwFlags = {
+        _l('Онлайн-кинотеатр', 'Streaming'): {'pwned'},
+        'Google': {'reused'},
+        _l('Маркетплейс', 'Online store'): {'reused'},
+        _l('Роутер', 'Router'): {'weak'},
+      };
+      m.pwChecked = true;
+      m.notifyListeners();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tapText(tester, tr('v2_attn'), contains: true);
+    }),
+    // API: жив ли токен — зелёный работает, красный нет, серый не проверялся.
+    const _Shot('22-tokens', Tabs.api, scene: 'tokens'),
+    // Коллеге — свой ключ на сервер; отозвать в одно нажатие.
+    _Shot('23-colleague', Tabs.people, scene: 'colleague', then: (tester, m) async {
+      await tapText(tester, tr('ppl_acc_btn'), contains: true);
+      // Отметить ещё один сервер — кнопка «Выдать и отправить» оживает.
+      final sw = find.byType(Sw);
+      expect(sw, findsWidgets);
+      await tester.tap(sw.last, warnIfMissed: false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+    }),
+    // Плейбук после «Проверить»: что поменялось бы на NAS, рядом «Применить».
+    _Shot('24-playbook', Tabs.play, scene: 'playbook', then: (tester, m) async {
+      await tapText(tester, _l('Защита SSH', 'SSH hardening'));
+      await tapText(tester, tr('pb_check'));
+      // Вниз — чтобы вывод прогона целиком попал в кадр.
+      final tail = find.textContaining('PLAY RECAP');
+      expect(tail, findsOneWidget);
+      unawaited(Scrollable.ensureVisible(tail.evaluate().first, alignment: 1));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }),
     if (_changes) ...[
       const _Shot('c1-api', Tabs.api),
       _Shot('c2-card', Tabs.res, favs: false, then: (tester, m) async {
@@ -796,6 +1047,8 @@ void main() {
     for (final s in list) {
       testWidgets('${s.name}.$lang', (tester) async {
         uiLang = lang;
+        _scene = s.scene;
+        _aiAsk = null;
         // Справочники категорий и тегов держат имена на языке, при котором
         // их создали, — пересоздаём под язык снимка.
         catStore = defaultCats();
@@ -804,6 +1057,8 @@ void main() {
         final settings = _settings(theme: s.theme);
         if (!s.favs) settings.favorites = [];
         settings.apply();
+        // Имя и роль агента в листе запроса берутся из живых настроек.
+        if (s.scene == 'ai') liveSettings = settings;
         final m = _DemoModel()..requestedTab = s.tab;
         await tester.binding.setSurfaceSize(s.narrow ? const Size(420, 760) : Size(_shotW ?? kMaxWidth, _shotH ?? 800));
         await tester.pumpWidget(RepaintBoundary(key: key, child: App(model: m, settings: settings)));
@@ -812,6 +1067,7 @@ void main() {
         if (s.then != null) await s.then!(tester, m);
         expect(tester.takeException(), isNull, reason: '${s.name}.$lang — что-то вылезло за край');
         await save(tester, '${s.name}.$lang.png');
+        if (s.after != null) await s.after!(tester, m);
 
         m.stopTouch();
         openCard.value = null;
@@ -824,6 +1080,9 @@ void main() {
           await tester.pump(const Duration(seconds: 10));
         }
         await tester.binding.setSurfaceSize(null);
+        _scene = '';
+        _aiAsk = null;
+        liveSettings = null;
         expect(_leaks, 0, reason: 'экран пытался запустить бинарь агента');
       });
     }

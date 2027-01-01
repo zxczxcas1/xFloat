@@ -267,7 +267,14 @@ impl Helper {
                 .read_line(&mut line)
                 .context(t2("помощник не ответил", "the helper did not answer"))?;
             if n == 0 {
-                bail!("{}", t2("помощник Рутокена закрылся — связь с токеном потеряна", "the Rutoken helper exited — the link to the token is lost"));
+                let why = self.exit_reason();
+                bail!(
+                    "{}",
+                    crate::f2!(
+                        "помощник Рутокена закрылся ({why}) — связь с токеном потеряна, попытка PIN не потрачена",
+                        "the Rutoken helper exited ({why}) — the link to the token is lost, no PIN attempt was spent"
+                    )
+                );
             }
             if line.trim_start().starts_with('{') {
                 break;
@@ -282,6 +289,33 @@ impl Helper {
             );
         }
         Ok(v)
+    }
+
+    /// Чем кончился процесс помощника: код выхода или сигнал. Ждём его
+    /// недолго — труба уже закрыта, значит процесс на выходе.
+    fn exit_reason(&mut self) -> String {
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(st)) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        if let Some(sig) = st.signal() {
+                            return format!("signal {sig}");
+                        }
+                    }
+                    return match st.code() {
+                        // Коды Windows вида 0xC0000005 читаются в hex.
+                        Some(c) if c < 0 => format!("0x{:08X}", c as u32),
+                        Some(c) => format!("code {c}"),
+                        None => "?".into(),
+                    };
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        "?".into()
     }
 
     fn bytes(&mut self, req: Value, field: &str) -> Result<Vec<u8>> {

@@ -1301,7 +1301,9 @@ class _PbDetailState extends State<_PbDetail> {
             const SizedBox(height: 2),
             // Кнопки: сетка 2×2 одинаковых по ширине и высоте, крестик —
             // в высоту обеих строк, удаление всегда с подтверждением.
-            Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            // IntrinsicHeight обязателен: карточка живёт в прокрутке, и
+            // растяжка по высоте без него — бесконечная высота и падение.
+            IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               Expanded(
                 child: Column(children: [
                   Row(children: [
@@ -1329,7 +1331,7 @@ class _PbDetailState extends State<_PbDetail> {
                   // нарушение и дожило до сюда.
                   child: Btn('', icon: 'x', danger: true, sm: false,
                       tip: tr('delete'), onTap: _delete)),
-            ]),
+            ])),
             if (_tail != null) ...[
               const SizedBox(height: 12),
               Container(

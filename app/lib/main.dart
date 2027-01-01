@@ -132,6 +132,8 @@ class App extends StatelessWidget {
               // Своя плашка — последней в стопке, поверх содержимого, но
               // под диалогами: они идут отдельным маршрутом.
               Positioned(top: 0, left: 0, right: 0, child: AppTitleBar(
+                // Vault открыт — в заголовке ключ и «Заблокировать».
+                lead: model.status.gate == Gate.unlocked ? KeyStrip(model: model) : null,
                 trailing: LangSwitch(
                   lang: settings.lang,
                   onPick: (l) {

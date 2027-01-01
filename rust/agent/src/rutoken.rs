@@ -1,39 +1,31 @@
-//! Рутокен / KazToken — фаза 7: первый шаг, разведка по PKCS#11.
-//!
-//! Эти токены говорят не PIV, а PKCS#11: вендорская библиотека
-//! (librtpkcs11ecp) транслирует вызовы в APDU. Мы грузим её в рантайме —
-//! зависимость появляется только у того, кто поставил Рутокен.
-//! KazToken — заказная разработка того же «Актива» (ARCHITECTURE §2),
-//! поэтому один и тот же код с высокой вероятностью увидит оба; путь к
-//! другой библиотеке подставляется через AGENT_PKCS11.
-//!
-//! Здесь СОЗНАТЕЛЬНО только чтение: перечислить слоты, показать токен,
-//! ёмкость и лимиты PIN. Запись/ключи — после проверки на живом железе
-//! (принцип «проверять, а не утверждать»). Дальше по плану:
-//! обёртка DEK через RSA-OAEP на борту, реестр
-//! способностей (у Рутокена ЭЦП 2.0 нет кнопки — присутствие берёт на
-//! себя второй канал).
-//!
-//! FFI: объявлен только префикс таблицы функций до C_GetTokenInfo —
-//! ровно то, что зовём. Раскладка структур — PKCS#11 v2.40, CK_ULONG
-//! на 64-битных unix — u64.
 
 use crate::daemon::t2;
 use anyhow::{anyhow, bail, Context, Result};
 
-type CkRv = u64;
-type CkUlong = u64;
+type CkRv = std::ffi::c_ulong;
+type CkUlong = std::ffi::c_ulong;
+
+/// Структура PKCS#11: на Windows упакована по байту, как в pkcs11.h.
+macro_rules! ffi {
+    ($(#[$m:meta])* struct $($rest:tt)*) => {
+        $(#[$m])*
+        #[cfg_attr(windows, repr(C, packed(1)))]
+        #[cfg_attr(not(windows), repr(C))]
+        struct $($rest)*
+    };
+}
 const CKR_OK: CkRv = 0;
 const CKF_TOKEN_PRESENT: CkUlong = 1;
 
-#[repr(C)]
+ffi! {
 #[derive(Clone, Copy)]
 struct CkVersion {
     major: u8,
     minor: u8,
 }
+}
 
-#[repr(C)]
+ffi! {
 struct CkInfo {
     cryptoki_version: CkVersion,
     manufacturer_id: [u8; 32],
@@ -41,8 +33,9 @@ struct CkInfo {
     library_description: [u8; 32],
     library_version: CkVersion,
 }
+}
 
-#[repr(C)]
+ffi! {
 struct CkTokenInfo {
     label: [u8; 32],
     manufacturer_id: [u8; 32],
@@ -63,13 +56,15 @@ struct CkTokenInfo {
     firmware_version: CkVersion,
     utc_time: [u8; 16],
 }
+}
 
+ffi! {
 /// Атрибут объекта: тип, значение, длина. Шаблон — массив таких.
-#[repr(C)]
 struct CkAttribute {
     kind: CkUlong,
     value: *mut std::ffi::c_void,
     len: CkUlong,
+}
 }
 
 // Классы и атрибуты, которыми пользуемся (PKCS#11 v2.40).
@@ -138,31 +133,34 @@ const CKF_SERIAL_SESSION: CkUlong = 0x0004;
 const CKU_USER: CkUlong = 1;
 const CK_TRUE: u8 = 1;
 
+ffi! {
 /// Что токен умеет данным механизмом и с какими длинами ключа.
-#[repr(C)]
 struct CkMechInfo {
     min_key_size: CkUlong,
     max_key_size: CkUlong,
     flags: CkUlong,
 }
+}
 
+ffi! {
 /// Механизм операции: что делаем и с какими параметрами.
-#[repr(C)]
 struct CkMechanism {
     mechanism: CkUlong,
     parameter: *mut std::ffi::c_void,
     parameter_len: CkUlong,
 }
+}
 
+ffi! {
 /// Параметры RSA-OAEP. Хеш и MGF задаём явно: молчаливый выбор вендора —
 /// последнее, на что стоит полагаться в шифровании ключа от Vault.
-#[repr(C)]
 struct CkOaepParams {
     hash_alg: CkUlong,
     mgf: CkUlong,
     source: CkUlong,
     source_data: *mut std::ffi::c_void,
     source_data_len: CkUlong,
+}
 }
 
 fn oaep_sha256() -> CkOaepParams {
@@ -175,11 +173,11 @@ fn oaep_sha256() -> CkOaepParams {
     }
 }
 
+ffi! {
 /// Префикс CK_FUNCTION_LIST: версия + указатели строго в порядке стандарта.
 /// Объявлены все до последней НУЖНОЙ нам функции; те, что не зовём,
 /// оставлены непрозрачными указателями — так сдвиг не соврёт, а ложных
 /// сигнатур в коде не появляется.
-#[repr(C)]
 struct FnList {
     version: CkVersion,
     c_initialize: unsafe extern "C" fn(*mut std::ffi::c_void) -> CkRv,
@@ -278,6 +276,7 @@ struct FnList {
         CkUlong,
         *mut CkUlong,
     ) -> CkRv,
+}
 }
 
 /// Где искать вендорскую библиотеку. Порядок — от штатного к экзотике;
@@ -419,7 +418,7 @@ pub fn probe_json() -> Result<()> {
                 if v == CkUlong::MAX { "null".into() } else { v.to_string() }
             };
             items.push(format!(
-                r#"{{"slot":{slot},"label":{},"model":{},"vendor":{},"serial":{},"fw":"{}.{}","hw":"{}.{}","mem_free":{},"mem_total":{},"has_vault":{},"recovery":{},"curve":{},"bits":{},"at_ceiling":{}}}"#,
+                r#"{{"slot":{slot},"label":{},"model":{},"vendor":{},"serial":{},"fw":"{}.{}","hw":"{}.{}","mem_free":{},"mem_total":{},"has_vault":{},"recovery":{},"curve":{},"bits":{},"at_ceiling":{},"pin_min":{},"pin_max":{}}}"#,
                 json_str(&text(&ti.label)),
                 json_str(&text(&ti.model)),
                 json_str(&text(&ti.manufacturer_id)),
@@ -433,6 +432,8 @@ pub fn probe_json() -> Result<()> {
                 json_str(facts.2),
                 facts.3,
                 facts.4,
+                num(ti.ul_min_pin_len),
+                num(ti.ul_max_pin_len),
             ));
         }
         (fl.c_finalize)(std::ptr::null_mut());
@@ -539,7 +540,7 @@ pub fn probe() -> Result<()> {
                 ti.firmware_version.major, ti.firmware_version.minor,
                 ti.hardware_version.major, ti.hardware_version.minor
             );
-            println!("  PIN       {}–{} символов", ti.ul_min_pin_len, ti.ul_max_pin_len);
+            println!("  PIN       {}–{} символов", { ti.ul_min_pin_len }, { ti.ul_max_pin_len });
             let cap = |v: CkUlong| -> String {
                 // CK_UNAVAILABLE_INFORMATION = !0 — токен не сообщает.
                 if v == CkUlong::MAX { "—".into() } else { format!("{v} байт") }
@@ -576,7 +577,7 @@ fn create_data(fl: &FnList, sess: CkUlong, value: &[u8]) -> Result<CkUlong, CkRv
     let class = CKO_DATA;
     let yes = CK_TRUE;
     let tpl = [
-        CkAttribute { kind: CKA_CLASS, value: &class as *const _ as *mut _, len: 8 },
+        CkAttribute { kind: CKA_CLASS, value: &class as *const _ as *mut _, len: std::mem::size_of::<CkUlong>() as CkUlong },
         CkAttribute { kind: CKA_TOKEN, value: &yes as *const _ as *mut _, len: 1 },
         CkAttribute { kind: CKA_PRIVATE, value: &yes as *const _ as *mut _, len: 1 },
         CkAttribute {
@@ -659,6 +660,15 @@ fn session(fl: &FnList, slot: CkUlong, pin: &str) -> Result<CkUlong> {
             // когда код полезен: с ним можно прийти к нам.
             match rv {
                 0xa0 => bail!("PIN не принят"),
+                // CKR_PIN_LEN_RANGE: длина вне границ токена — до сверки
+                // дело не дошло, попытка цела.
+                0xa2 => bail!(
+                    "{}",
+                    t2(
+                        "PIN такой длины этот токен не принимает — попытка не потрачена",
+                        "the token does not take a PIN of this length — no attempt was spent"
+                    )
+                ),
                 0xa4 => bail!(
                     "{}",
                     t2(
@@ -711,6 +721,18 @@ fn serial(fl: &FnList, slot: CkUlong) -> String {
             return String::new();
         }
         text(&ti.serial_number)
+    }
+}
+
+/// Границы длины PIN, которые сообщает сам токен: (min, max).
+/// `CkUlong::MAX` — токен не сказал.
+fn pin_limits(fl: &FnList, slot: CkUlong) -> (CkUlong, CkUlong) {
+    unsafe {
+        let mut ti = std::mem::zeroed::<CkTokenInfo>();
+        if (fl.c_get_token_info)(slot, &mut ti) != CKR_OK {
+            return (CkUlong::MAX, CkUlong::MAX);
+        }
+        (ti.ul_min_pin_len, ti.ul_max_pin_len)
     }
 }
 
@@ -1290,7 +1312,7 @@ fn create_labeled(
     let no = 0u8;
     let priv_flag: *const u8 = if private { &yes } else { &no };
     let tpl = [
-        CkAttribute { kind: CKA_CLASS, value: &class as *const _ as *mut _, len: 8 },
+        CkAttribute { kind: CKA_CLASS, value: &class as *const _ as *mut _, len: std::mem::size_of::<CkUlong>() as CkUlong },
         CkAttribute { kind: CKA_TOKEN, value: &yes as *const _ as *mut _, len: 1 },
         CkAttribute { kind: CKA_PRIVATE, value: priv_flag as *mut _, len: 1 },
         CkAttribute { kind: CKA_LABEL, value: label.as_ptr() as *mut _, len: label.len() as CkUlong },
@@ -1393,8 +1415,10 @@ impl Session {
         serial(self.fl, self.slot)
     }
 
+    // На unix CkUlong и есть u64, на Windows — u32: приведение нужно там.
+    #[allow(clippy::unnecessary_cast)]
     pub fn slot(&self) -> u64 {
-        self.slot
+        self.slot as u64
     }
 
     /// Завести ключ-обёртку, если его ещё нет. Возвращает (публичный,
@@ -1637,6 +1661,23 @@ impl Session {
         if new_pin == old_pin {
             bail!("{}", t2("новый PIN совпадает со старым", "the new PIN is the same as the old one"));
         }
+        // Своя граница длины у токена: её задаёт политика, и у сброшенного
+        // утилитой «Актива» она обычно 6. Говорим это словами ДО вызова —
+        // иначе человек получил бы голый код 0xa1 и не понял бы, что делать.
+        let (min, max) = pin_limits(self.fl, self.slot);
+        let n = new_pin.chars().count() as CkUlong;
+        if min != CkUlong::MAX && n < min {
+            bail!("{}", crate::f2!(
+                "этот Рутокен требует PIN не короче {min} цифр — так настроен сам токен",
+                "this Rutoken needs a PIN of at least {min} digits — the token itself is set up so"
+            ));
+        }
+        if max != CkUlong::MAX && max > 0 && n > max {
+            bail!("{}", crate::f2!(
+                "этот Рутокен принимает PIN не длиннее {max} цифр",
+                "this Rutoken takes a PIN of at most {max} digits"
+            ));
+        }
         let rv = unsafe {
             (self.fl.c_set_pin)(
                 self.sess,
@@ -1874,7 +1915,7 @@ pub fn mechanisms(want_slot: Option<&str>) -> Result<()> {
             let sizes = if (fl.c_get_mechanism_info)(slot, m, &mut info) == CKR_OK
                 && info.max_key_size > 0
             {
-                format!(" · ключ {}–{} бит", info.min_key_size, info.max_key_size)
+                format!(" · ключ {}–{} бит", { info.min_key_size }, { info.max_key_size })
             } else {
                 String::new()
             };
@@ -2154,4 +2195,39 @@ pub fn vko_selftest(pin: &str, want_slot: Option<&str>) -> Result<()> {
         None => println!("\nитог: согласование не заработало ни в одном сочетании"),
     }
     Ok(())
+}
+
+/// Раскладка структур — против pkcs11.h. Ошибка здесь не видна ни
+/// компилятору, ни тестам с железом на маке: на Windows она жила с
+/// первого дня и роняла помощника на первом же вызове.
+#[cfg(test)]
+mod layout {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_pack1_ulong32() {
+        assert_eq!(size_of::<CkUlong>(), 4);
+        assert_eq!(offset_of!(FnList, c_initialize), 2);
+        assert_eq!(size_of::<CkTokenInfo>(), 160);
+        assert_eq!(size_of::<CkInfo>(), 72);
+        assert_eq!(size_of::<CkAttribute>(), 16);
+        assert_eq!(size_of::<CkMechanism>(), 16);
+        assert_eq!(size_of::<CkMechInfo>(), 12);
+        assert_eq!(size_of::<CkOaepParams>(), 24);
+    }
+
+    #[test]
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    fn unix_natural_ulong64() {
+        assert_eq!(size_of::<CkUlong>(), 8);
+        assert_eq!(offset_of!(FnList, c_initialize), 8);
+        assert_eq!(size_of::<CkTokenInfo>(), 208);
+        assert_eq!(size_of::<CkInfo>(), 88);
+        assert_eq!(size_of::<CkAttribute>(), 24);
+        assert_eq!(size_of::<CkMechanism>(), 24);
+        assert_eq!(size_of::<CkMechInfo>(), 24);
+        assert_eq!(size_of::<CkOaepParams>(), 40);
+    }
 }

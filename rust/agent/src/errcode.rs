@@ -29,6 +29,10 @@ pub const TABLE: &[(&str, &str)] = &[
     // Выдача доступа ИИ: запрос сменился, пока был открыт лист (aibind.rs).
     ("запрос агента сменился", "e_ai_request_changed"),
     ("the agent request changed", "e_ai_request_changed"),
+    ("помощник Рутокена закрылся", "e_rt_helper"),
+    ("the Rutoken helper exited", "e_rt_helper"),
+    ("PIN такой длины этот токен не принимает", "e_rt_pin_len"),
+    ("the token does not take a PIN of this length", "e_rt_pin_len"),
     ("PIN второго ключа не принят", "e_pin_bad2"),
     ("PIN не принят", "e_pin_bad"),
     ("PIN пуст", "e_pin_empty"),

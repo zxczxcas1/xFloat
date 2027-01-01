@@ -8,6 +8,7 @@
 // Значение токена в приложение не заходит и здесь: поле отдаёт строку
 // демону, тот кладёт её КРИТИЧНОЙ записью Vault — то есть каждый прогон
 // с ней потребует PIN и касания.
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'ai_connect.dart';
@@ -129,6 +130,8 @@ String aiGrantSummary(Map<String, dynamic> g) {
   }
   return '$when · $what'
       '${g['crit'] == true ? ' · ${tr('ai_mcp_once_on')}' : ''}'
+      // Пропуск: обычный ssh агента входит на серверы сам, без касаний.
+      '${g['pass'] is Map && g['pass']['valid'] == true ? ' · ${tr('ai_mcp_pass_on')}' : ''}'
       '${g['reveal'] == true ? ' · ${tr('ai_mcp_reveal_on')}' : ''}'
       '${g['edit'] == true ? ' · ${tr('ai_mcp_edit_on')}' : ''}'
       '${res('tg', 'acc_tg_all')}${res('mail', 'acc_mail_all')}${res('google', 'gg_all_acc')}';
@@ -356,6 +359,8 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
     }
   }
   var tgOn = tg.isNotEmpty, mailOn = mail.isNotEmpty, ggOn = google.isNotEmpty;
+  var simple = now == null;
+  var preset = liveSettings?.grantPreset == 'full' ? 'full' : 'use';
   // Аккаунты, боты и ящики спрашиваем, только когда ресурс включили: за
   // чатами служба ходит в сеть, и держать лист ради них незачем.
   Future<List<_Grp>>? chatsF, boxesF, ggF;
@@ -426,10 +431,7 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
                           Text(tr(emptyKey), style: ui(t, 11.5, color: t.ink3)),
                       ]);
                     }));
-    return Column(mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Flexible(child: SingleChildScrollView(child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+    final head = <Widget>[
       Text(who.isEmpty ? tr('ai_mcp_grant_t') : tr('ai_mcp_asks').replaceAll('%s', _whoLine(who)),
           style: ui(t, 15, weight: 600)),
       if (peer != null) ...[
@@ -442,7 +444,108 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
       ],
       if (why.isNotEmpty) ...[
         const SizedBox(height: 6),
-        Text('«$why»', style: ui(t, 12.5, color: t.ink)),
+        Text('«$why»', style: ui(t, 12.5, color: t.ink), maxLines: 3, overflow: TextOverflow.ellipsis),
+      ],
+    ];
+    final buttons = Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+      Btn(tr('cancel'), quiet: true, sm: false,
+          onTap: () => Navigator.of(context).pop(false)),
+      const SizedBox(width: 8),
+      Btn(tr('ai_mcp_grant'), solid: true, sm: false,
+          onTap: () => Navigator.of(context).pop(true)),
+    ]);
+    if (simple) {
+      // Строка выбора: вся строка нажимается, отмеченная — с точкой.
+      Widget opt(String id, String title, String sub) {
+        final on = id == preset;
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => set(() {
+            if (id == 'custom') {
+              simple = false;
+            } else {
+              preset = id;
+            }
+          }),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Container(
+                  width: 16, height: 16, alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                          color: id == 'custom' ? Colors.transparent : on ? t.acc : t.ink3,
+                          width: 1.5)),
+                  child: on
+                      ? Container(width: 8, height: 8,
+                          decoration: BoxDecoration(shape: BoxShape.circle, color: t.acc))
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(title, style: ui(t, 12.5, weight: 600, color: on ? t.ink : t.ink2)),
+                const SizedBox(height: 2),
+                Text(sub, style: ui(t, 11.5, color: t.ink3)),
+              ])),
+            ]),
+          ),
+        );
+      }
+      final rule = Container(height: 1, color: t.lineSoft);
+      // Enter — выдать отмеченное: окно всплыло, рука на клавиатуре, дальше
+      // PIN набирается с неё же.
+      return Focus(
+        autofocus: true,
+        onKeyEvent: (_, e) {
+          if (e is KeyDownEvent &&
+              (e.logicalKey == LogicalKeyboardKey.enter ||
+                  e.logicalKey == LogicalKeyboardKey.numpadEnter)) {
+            Navigator.of(context).pop(true);
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: Column(mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ...head,
+          const SizedBox(height: 12),
+          Container(
+            decoration: BoxDecoration(
+                color: t.surf2,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: t.line)),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              opt('full', tr('ai_mcp_p_full'), tr('ai_mcp_p_full_sub')),
+              rule,
+              opt('use', tr('ai_mcp_p_use'), tr('ai_mcp_p_use_sub')),
+              rule,
+              opt('custom', tr('ai_mcp_p_custom'), tr('ai_mcp_p_custom_sub')),
+            ]),
+          ),
+          const SizedBox(height: 10),
+          Text(tr('ai_mcp_grant_how2'), style: ui(t, 11.5, color: t.ink3)),
+          const SizedBox(height: 14),
+          buttons,
+        ]),
+      );
+    }
+    return Column(mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Flexible(child: SingleChildScrollView(child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ...head,
+      // Назад к трём строкам — только новому агенту: у «Изменить» простого
+      // вида нет, там правят то, что уже выдано.
+      if (now == null) ...[
+        const SizedBox(height: 6),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Btn(tr('ai_mcp_p_back'), quiet: true, onTap: () => set(() => simple = true)),
+        ),
       ],
       const SizedBox(height: 7),
       Text(tr('ai_mcp_grant_how'), style: ui(t, 12.5, color: t.ink2)),
@@ -486,16 +589,24 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
           'gg_res_none'),
       ]))),
       const SizedBox(height: 14),
-      Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-        Btn(tr('cancel'), quiet: true, sm: false,
-            onTap: () => Navigator.of(context).pop(false)),
-        const SizedBox(width: 8),
-        Btn(tr('ai_mcp_grant'), solid: true, sm: false,
-            onTap: () => Navigator.of(context).pop(true)),
-      ]),
+      buttons,
     ]);
   }));
   if (go != true) return false;
+  // Простой выбор: состав зашит здесь, а не в настройках окна.
+  if (simple) {
+    final full = preset == 'full';
+    m = full ? 2 : 0; // «пока не отзову» / «на 1 час»
+    k = 0; // все записи
+    once = true;
+    reveal = full;
+    edit = full;
+    tgOn = mailOn = ggOn = full;
+    for (final x in [tg, mail, google]) {
+      x.clear();
+      if (full) x.add('*');
+    }
+  }
   // Лист уже закрыт: пин-пад и сцена касания — поверх окна, не под листом.
   final kind = kinds[k];
   final values = kind == 'tags' ? [tags[v]] : kind == 'cats' ? [cats[v]] : <String>[];
@@ -504,7 +615,20 @@ Future<bool> aiGrantSheet(BuildContext context, AppModel model,
       once: once, who: who, req: reqId,
       tg: tgOn ? tg.toList() : const [], mail: mailOn ? mail.toList() : const [],
       google: ggOn ? google.toList() : const []);
-  if (context.mounted) toast(context, r['ok'] == true ? tr('ai_mcp_granted') : errOf(r));
+  if (r['ok'] == true && simple) {
+    final ls = liveSettings;
+    if (ls != null && ls.grantPreset != preset) {
+      ls.grantPreset = preset;
+      ls.save();
+    }
+  }
+  // Доступ выдан, а пропуск на серверы ключ не подписал (не коснулись):
+  // говорим прямо — иначе агент пойдёт на серверы и упрётся в касания.
+  final passErr = '${r['pass_error'] ?? ''}';
+  if (context.mounted) {
+    toast(context, r['ok'] != true ? errOf(r)
+        : passErr.isEmpty ? tr('ai_mcp_granted') : trs('ai_mcp_granted_nopass', passErr));
+  }
   return r['ok'] == true;
 }
 

@@ -5,6 +5,48 @@
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Only the latest releases are listed here.
 
+## [0.4.64] — 2027-01-01
+
+### Added
+- **AI agents use plain `ssh`, `scp`, `rsync` and `git`** on the servers
+  you granted, without a touch for every login (Mac and Linux). When you
+  grant access, the key signs a temporary pass: it lives in the service's
+  memory, works only on the granted servers and ends with the access.
+  xFloat adds the pass line to a server on the first visit. Network
+  devices are left alone — there xFloat logs in itself.
+- **Three choices when granting AI access:** "Full access", "Use only, for
+  1 hour", "Customize…".
+- **Access survives a restart of Claude.** The same chat picks it up
+  silently; an unknown process still asks the owner. Stopping the xFloat
+  service still resets access.
+- **Telegram for agents:** files from the granted chats, sending files
+  with the owner's confirmation, and reading a chat to its beginning
+  instead of the last 200 messages.
+- **Mail for agents:** formatted messages with attachments, replies in the
+  same thread, replacing their own draft, downloading attachments, search
+  in all folders, folders by role (Sent, Drafts…).
+
+### Changed
+- **Secrets and Keys** are compact lists with keyboard control.
+- **Journal:** three outcomes — done, error (the command, server or
+  network failed) and refused (by xFloat or the owner).
+- The guide for agents is shorter and arrives by topic.
+
+### Removed
+- The AI tool `xfloat_connect`: plain `ssh` does the same. `xfloat_ssh`
+  stays for `sudo` with the record's password, background jobs, Windows
+  and chats without a terminal.
+
+### Fixed
+- **Rutoken on Windows** no longer fails right after the PIN is entered;
+  the token PIN is 4 to 8 digits if the token allows it.
+- **Windows:** starting xFloat again shows the open window instead of a
+  second copy.
+- **SSH login PIN window** no longer appears when the key was simply not
+  touched, says who is connecting and where, and is one for several
+  logins at once.
+- CSV and TXT attachments in other encodings are no longer damaged.
+
 ## [0.4.62] — 2026-12-19
 
 ### Fixed
@@ -139,6 +181,47 @@ Only the latest releases are listed here.
 - Linux: the tray icon on GNOME, COSMIC and Unity.
 
 ## По-русски
+
+### [0.4.64] — 2027-01-01
+
+**Добавлено**
+- **ИИ-агенты ходят обычным `ssh`, `scp`, `rsync` и `git`** на выданные
+  серверы без касания на каждый вход (Мак и Linux). При выдаче доступа
+  ключ подписывает временный пропуск: он живёт в памяти службы, действует
+  только на выданные серверы и гаснет вместе с доступом. Строку пропуска
+  xFloat ставит на сервер при первом заходе. Сетевое железо не трогает —
+  туда входит сам.
+- **Три варианта выдачи доступа ИИ:** «Полный доступ», «Только
+  пользоваться, на 1 час», «Настроить…».
+- **Доступ переживает перезапуск Claude.** Тот же чат подхватывает его
+  молча; незнакомый процесс по-прежнему спрашивает владельца. Остановка
+  службы xFloat доступ сбрасывает, как и раньше.
+- **Telegram для агентов:** файлы из выданных чатов, отправка своих с
+  подтверждением владельца, чтение чата до начала, а не последних 200
+  сообщений.
+- **Почта для агентов:** письма с оформлением и вложениями, ответ в ту же
+  цепочку, замена своего черновика, скачивание вложений, поиск по всем
+  папкам, папки по роли («Отправленные», «Черновики»…).
+
+**Изменено**
+- **«Секреты» и «Ключи»** — плотными списками, с управлением с клавиатуры.
+- **Журнал:** три исхода — выполнено, ошибка (у команды, сервера или
+  сети) и отказ (xFloat или владельца).
+- Справка агентам короче и приходит по темам.
+
+**Убрано**
+- Инструмент ИИ `xfloat_connect`: то же делает обычный `ssh`. `xfloat_ssh`
+  остаётся для `sudo` с паролем записи, фоновых задач, Windows и чатов без
+  терминала.
+
+**Исправлено**
+- **Рутокен на Windows** больше не падает сразу после ввода PIN; PIN
+  токена — от 4 до 8 цифр, если токен это разрешает.
+- **Windows:** повторный запуск показывает открытое окно, а не вторую
+  копию.
+- **Окно PIN при входе по SSH** не появляется, когда ключа просто не
+  коснулись; говорит, кто и куда входит; одно на несколько входов разом.
+- Вложения CSV и TXT в других кодировках больше не портятся.
 
 ### [0.4.62] — 2026-12-19
 

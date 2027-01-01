@@ -68,8 +68,9 @@ class _PinChangeState extends State<_PinChange> {
   }
 
   Future<void> _onPin(List<int> digits) async {
-    if (digits.length < 6) {
-      setState(() => _error = tr('e_pin_len'));
+    final token = widget.model.status.isToken;
+    if (digits.length < (token ? rtPinMin : 6)) {
+      setState(() => _error = tr(token ? 'e_pin_len_rt' : 'e_pin_len'));
       return;
     }
     if (_step == _Step.cur) {
@@ -185,8 +186,8 @@ class _PinChangeState extends State<_PinChange> {
       // жёсткая шестёрка не давала задумать восьмизначный (ревизия).
       PinPad(
         key: ValueKey(_step),
-        length: token && _step == _Step.cur ? 12 : 8,
-        minLength: 6,
+        length: token && _step == _Step.cur ? rtPinCurMax : 8,
+        minLength: token ? rtPinMin : 6,
         error: _error != null,
         onComplete: _onPin,
       ),

@@ -161,10 +161,25 @@ void main() {
       await mount(tester, VaultPane(model: model, settings: settings, compact: compact), compact);
       expect(tester.takeException(), isNull);
       await shot(tester, 'vault-root-${sz(compact)}');
-      await tester.tap(find.text('Проекты 3'));
+      expect(find.text('Внутри:'), findsNothing);
+      await tester.tap(find.text('Все папки'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(tester.takeException(), isNull, reason: 'меню папок вылезло за край');
+      for (final name in ['Проекты', 'Сервисы', 'Demo', 'Прод', 'Дом']) {
+        expect(find.text(name), findsOneWidget, reason: 'в дереве нет папки «$name»');
+      }
+      await shot(tester, 'vault-folders-menu-${sz(compact)}');
+      await tester.tap(find.text('Проекты'));
+      await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
       expect(tester.takeException(), isNull, reason: 'фильтр папок вылез за край');
-      expect(find.text('Внутри:'), findsOneWidget);
+      // Кнопка названа открытой папкой, в списке — только её записи.
+      expect(find.text('Все папки'), findsNothing);
+      expect(find.text('Проекты'), findsOneWidget);
+      expect(find.text('Портал — прод'), findsOneWidget);
+      expect(find.text('Demo API'), findsOneWidget, reason: 'вложенная папка входит в открытую');
+      expect(find.text('NAS'), findsNothing, reason: 'запись из другой папки ушла из списка');
       await shot(tester, 'vault-projects-${sz(compact)}');
       await unmount(tester);
     });

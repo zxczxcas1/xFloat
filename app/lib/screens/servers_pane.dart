@@ -794,7 +794,10 @@ class _ServerCardState extends State<_ServerCard> {
   /// Чья строка authorized_keys — словами: человек, наш ключ, резерв или
   /// неизвестный (тогда — его комментарий).
   InlineSpan _keyWho(Tk t, Map<String, dynamic> k) {
-    final alg = TextSpan(text: ' · ${k['alg'] ?? ''}', style: ui(t, 11.5, color: t.ink3));
+    // Строка пропуска (cert-authority) — рядом с ключом, но это не ключ.
+    final alg = TextSpan(
+        text: '${k['pass'] == true ? ' · ${tr('srv_key_pass')}' : ''} · ${k['alg'] ?? ''}',
+        style: ui(t, 11.5, color: t.ink3));
     return switch ('${k['who'] ?? (k['ours'] == true ? 'ours' : 'unknown')}') {
       'person' => TextSpan(children: [
           TextSpan(text: '${k['name']}', style: ui(t, 12.5, weight: 600, color: t.ink)), alg]),

@@ -202,8 +202,8 @@ class _TouchSceneState extends State<TouchScene> {
             ],
             PinPad(
                 dense: MediaQuery.of(context).size.height < 640,
-                length: ask.token ? 12 : 6,
-                minLength: ask.token ? 6 : null,
+                length: ask.token ? rtPinCurMax : 6,
+                minLength: ask.token ? rtPinMin : null,
                 onComplete: (d) {
                   m.bioStale = false;
                   stage.answer(d);

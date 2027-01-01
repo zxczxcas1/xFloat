@@ -80,6 +80,12 @@ pub fn verified() -> bool {
     cell().is_some()
 }
 
+/// То же, но не дожидаясь занятого токена: `None` — с ним идёт операция.
+pub fn verified_now() -> Option<bool> {
+    let g = RT.get_or_init(|| Mutex::new(None)).try_lock().ok()?;
+    Some(g.is_some())
+}
+
 /// Серийник токена открытой сессии.
 pub fn serial() -> Option<String> {
     cell().as_ref().map(|h| h.serial.clone())

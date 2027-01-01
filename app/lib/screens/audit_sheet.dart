@@ -8,6 +8,12 @@ import '../theme.dart';
 import '../widgets/kit.dart' show FChip;
 import '../widgets/ui.dart';
 
+String auditRes(Map<String, dynamic> e) {
+  final r = e['res'];
+  if (r == 'ok' || r == 'err' || r == 'deny') return r as String;
+  return e['ok'] == true ? 'ok' : 'deny';
+}
+
 /// Кто совершил действие — коротким словом. Для ИИ — его имя.
 String auditWho(Map<String, dynamic> e) {
   final client = (e['client'] as String?) ?? '';
@@ -37,11 +43,12 @@ Future<void> auditSheet(BuildContext context, AppModel model,
     return '${p(d.day)}.${p(d.month)} ${p(d.hour)}:${p(d.minute)}';
   }
 
-  var filter = aiOnly ? 1 : 0; // 0 все · 1 ИИ · 2 отказы
+  var filter = aiOnly ? 1 : 0; // 0 все · 1 ИИ · 2 отказы · 3 ошибки
   await sheet(context, StatefulBuilder(builder: (context, set) {
     final events = all.where((e) => switch (filter) {
           1 => aiRelated(e),
-          2 => e['ok'] != true,
+          2 => auditRes(e) == 'deny',
+          3 => auditRes(e) == 'err',
           _ => true,
         }).toList();
     return Column(mainAxisSize: MainAxisSize.min,
@@ -54,6 +61,7 @@ Future<void> auditSheet(BuildContext context, AppModel model,
         FChip(tr('au_all'), filter == 0, onTap: () => set(() => filter = 0)),
         FChip(tr('au_only_ai'), filter == 1, icon: 'shield',
             onTap: () => set(() => filter = 1)),
+        FChip(tr('au_errs'), filter == 3, onTap: () => set(() => filter = 3)),
         FChip(tr('au_fails'), filter == 2, warn: true,
             onTap: () => set(() => filter = 2)),
       ]),
@@ -65,7 +73,10 @@ Future<void> auditSheet(BuildContext context, AppModel model,
         )
       else
         ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 440),
+          // Лента — на остаток высоты окна: в компактном окне (620) полная
+          // лента на 440 выталкивала кнопку «Закрыть» за край.
+          constraints: BoxConstraints(
+              maxHeight: (MediaQuery.sizeOf(context).height - 290).clamp(160.0, 440.0)),
           child: ListView(shrinkWrap: true, children: [
             for (final e in events) _row(t, e, when),
           ]),
@@ -91,47 +102,67 @@ bool aiRelated(Map<String, dynamic> e) {
 }
 
 Widget _row(Tk t, Map<String, dynamic> e, String Function(int) when) {
-  final ok = e['ok'] == true;
+  final res = auditRes(e);
   final ai = aiRelated(e);
   final target = (e['target'] as String?) ?? '';
   final detail = (e['detail'] as String?) ?? '';
+  final time = Text(when((e['ts'] as num?)?.toInt() ?? 0), style: mono(t, 10.5, color: t.ink3));
+  // Человеческое имя события от службы; своего нет — как есть.
+  final title = Text((e['said'] as String?) ?? (e['ev'] as String? ?? '?'),
+      overflow: TextOverflow.ellipsis,
+      style: ui(t, 11.5, weight: 600, color: res == 'deny' ? t.crit : t.ink));
+  final rec = Text(target, overflow: TextOverflow.ellipsis, style: mono(t, 10.5, color: t.ink2));
+  final who = Text(auditWho(e), overflow: TextOverflow.ellipsis,
+      style: ui(t, 10.5, weight: ai ? 600 : 400, color: ai ? t.acc : t.ink3));
+  final mark = res == 'ok'
+      ? null
+      : Text(tr(res == 'err' ? 'au_error' : 'au_denied'),
+          style: ui(t, 10.5, color: res == 'err' ? t.warn : t.crit));
   return Container(
     padding: const EdgeInsets.symmetric(vertical: 6),
     decoration: BoxDecoration(border: Border(top: BorderSide(color: t.lineSoft))),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [
-        Text(when((e['ts'] as num?)?.toInt() ?? 0), style: mono(t, 10.5, color: t.ink3)),
-        const SizedBox(width: 9),
-        // Человеческое имя события от службы; своего нет — как есть.
-        Flexible(
-          child: Text((e['said'] as String?) ?? (e['ev'] as String? ?? '?'),
-              overflow: TextOverflow.ellipsis,
-              style: ui(t, 11.5, weight: 600, color: ok ? t.ink : t.crit)),
-        ),
-        if (target.isNotEmpty) ...[
-          const SizedBox(width: 8),
-          Flexible(
-            flex: 2,
-            child: Text(target, overflow: TextOverflow.ellipsis,
+    child: LayoutBuilder(builder: (context, box) {
+      // В узком окне имя агента и запись съедали название события до
+      // одной буквы («И…»): там они уходят на вторую строку.
+      final narrow = box.maxWidth < 460;
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (narrow) ...[
+          Row(children: [
+            time,
+            const SizedBox(width: 9),
+            Expanded(child: title),
+            if (mark != null) ...[const SizedBox(width: 6), mark],
+          ]),
+          Padding(
+            padding: const EdgeInsets.only(left: 74, top: 2),
+            child: Row(children: [
+              if (target.isNotEmpty) ...[Flexible(child: rec), const SizedBox(width: 8)],
+              Flexible(child: who),
+            ]),
+          ),
+        ] else
+          // Название события — целиком (до 200), имя агента — до 130,
+          // остаток строки — записи: раньше название делило место с
+          // записью и обрезалось («ИИ пора…»).
+          Row(children: [
+            time,
+            const SizedBox(width: 9),
+            ConstrainedBox(constraints: const BoxConstraints(maxWidth: 200), child: title),
+            const SizedBox(width: 8),
+            Expanded(child: target.isEmpty ? const SizedBox.shrink() : rec),
+            const SizedBox(width: 8),
+            ConstrainedBox(constraints: const BoxConstraints(maxWidth: 130), child: who),
+            if (mark != null) ...[const SizedBox(width: 6), mark],
+          ]),
+        if (detail.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(left: 74, top: 2),
+            // Четыре строки: подробности агента бывают списком правок
+            // (переименование папки, перенос входа), и двух не хватало.
+            child: Text(detail, maxLines: 4, overflow: TextOverflow.ellipsis,
                 style: mono(t, 10.5, color: t.ink2)),
           ),
-        ],
-        const Spacer(),
-        Text(auditWho(e), overflow: TextOverflow.ellipsis,
-            style: ui(t, 10.5, weight: ai ? 600 : 400, color: ai ? t.acc : t.ink3)),
-        if (!ok) ...[
-          const SizedBox(width: 6),
-          Text(tr('au_denied'), style: ui(t, 10.5, color: t.crit)),
-        ],
-      ]),
-      if (detail.isNotEmpty)
-        Padding(
-          padding: const EdgeInsets.only(left: 74, top: 2),
-          // Четыре строки: подробности агента бывают списком правок
-          // (переименование папки, перенос входа), и двух не хватало.
-          child: Text(detail, maxLines: 4, overflow: TextOverflow.ellipsis,
-              style: mono(t, 10.5, color: t.ink2)),
-        ),
-    ]),
+      ]);
+    }),
   );
 }

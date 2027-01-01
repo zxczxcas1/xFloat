@@ -255,6 +255,7 @@ pub(crate) fn absorb(bot: &mut Bot, mem: &mut HashMap<i64, VecDeque<Msg>>, ups: 
                 from: from_of(m),
                 out: false,
                 text: text_of(m),
+                file: crate::tg_files::of_bot(m),
             };
             let q = mem.entry(seen.id).or_default();
             // Правка приходит тем же message_id — заменяем, а не копим.
@@ -374,13 +375,31 @@ impl Backend for BotLive {
         Ok(chat_from(&s))
     }
 
-    fn history(&self, chat: i64, limit: usize, since: i64) -> Result<Vec<Msg>, String> {
+    fn history(&self, chat: i64, limit: usize, since: i64, before: i64) -> Result<Vec<Msg>, String> {
         self.poll()?;
         let mem = msgs().lock().unwrap_or_else(|e| e.into_inner());
         let q = mem.get(&self.id).and_then(|m| m.get(&chat));
-        let all: Vec<Msg> = q.map(|q| q.iter().filter(|m| since == 0 || m.date >= since).cloned().collect()).unwrap_or_default();
+        let all: Vec<Msg> = q.map(|q| q.iter().filter(|m| (since == 0 || m.date >= since) && (before == 0 || m.id < before)).cloned().collect()).unwrap_or_default();
         let skip = all.len().saturating_sub(limit);
         Ok(all.into_iter().skip(skip).collect())
+    }
+
+    fn message(&self, chat: i64, id: i64) -> Result<Msg, String> {
+        self.history(chat, KEEP, 0, 0)?.into_iter().find(|m| m.id == id).ok_or_else(|| crate::f2!(
+            "сообщения {} у бота нет: он помнит только пришедшее, пока служба работала",
+            "the bot has no message {}: it remembers only what arrived while the service was running", id))
+    }
+
+    /// getFile → адрес → сам файл. Адрес содержит токен, поэтому и он
+    /// уходит curl только через stdin.
+    fn fetch(&self, f: &crate::tg_files::TgFile) -> Result<Vec<u8>, String> {
+        if f.size > crate::tg_files::BOT_GET_CAP {
+            return Err(t2("больше 20 МБ: ботам Telegram такие файлы не отдаёт",
+                "over 20 MB: Telegram does not give such files to bots").into());
+        }
+        let r = call(&self.token, "getFile", &[("file_id", &f.handle)])?;
+        let path = r.get("file_path").and_then(Value::as_str).unwrap_or("");
+        download(&download_config(&self.token, path)?, crate::tg_files::secs_for(f.size, 60))
     }
 
     fn send(&self, chat: i64, text: &str) -> Result<i64, String> {
@@ -395,11 +414,15 @@ impl Backend for BotLive {
     /// sendDocument: файл — multipart через curl, токен по-прежнему
     /// только в stdin-конфиге.
     fn send_file(&self, chat: i64, path: &std::path::Path, caption: &str) -> Result<i64, String> {
-        self.upload_as(chat, path, caption, false)
+        let r = self.upload_as(chat, path, caption, false)?;
+        // Отправленное агентом он видит и в чате, как и свой текст.
+        // Передачи («Поделиться», send_file_fmt) сюда не попадают.
+        self.remember(chat, &r, text_of(&r));
+        Ok(r.get("message_id").and_then(Value::as_i64).unwrap_or(0))
     }
 
     fn send_file_fmt(&self, chat: i64, path: &std::path::Path, m: &crate::tg_fmt::Fmt) -> Result<i64, String> {
-        self.upload_as(chat, path, m.to_html(), true)
+        self.upload_as(chat, path, m.to_html(), true).map(|r| r.get("message_id").and_then(Value::as_i64).unwrap_or(0))
     }
 }
 
@@ -413,25 +436,29 @@ impl BotLive {
                 &[("chat_id", &chat_s), ("text", h), ("parse_mode", "HTML"), ("link_preview_options", "{\"is_disabled\":true}")])?,
             None => call(&self.token, "sendMessage", &[("chat_id", &chat_s), ("text", text)])?,
         };
-        let id = r.get("message_id").and_then(Value::as_i64).unwrap_or(0);
-        let date = r.get("date").and_then(Value::as_i64).unwrap_or(0);
-        // Своё сообщение — тоже в память: агент, читающий чат, видит весь
-        // разговор, а не только то, что писали боту.
+        self.remember(chat, &r, text.to_string());
+        Ok(r.get("message_id").and_then(Value::as_i64).unwrap_or(0))
+    }
+
+    /// Своё сообщение — тоже в память: агент, читающий чат, видит весь
+    /// разговор, а не только то, что писали боту.
+    fn remember(&self, chat: i64, sent: &Value, text: String) {
+        let n = |k: &str| sent.get(k).and_then(Value::as_i64).unwrap_or(0);
         let mut mem = msgs().lock().unwrap_or_else(|e| e.into_inner());
         let q = mem.entry(self.id.clone()).or_default().entry(chat).or_default();
-        q.push_back(Msg { id, date, from: format!("@{}", self.username), out: true, text: text.to_string() });
+        q.push_back(Msg { id: n("message_id"), date: n("date"), from: format!("@{}", self.username), out: true, text,
+            file: crate::tg_files::of_bot(sent) });
         while q.len() > KEEP {
             q.pop_front();
         }
-        Ok(id)
     }
 
-    fn upload_as(&self, chat: i64, path: &std::path::Path, caption: &str, html: bool) -> Result<i64, String> {
+    fn upload_as(&self, chat: i64, path: &std::path::Path, caption: &str, html: bool) -> Result<Value, String> {
         let v = upload(&self.token, chat, path, caption, html).map_err(|e| format!("{e:#}"))?;
         if v.get("ok") != Some(&Value::Bool(true)) {
             return Err(api_err(&v));
         }
-        Ok(v.pointer("/result/message_id").and_then(Value::as_i64).unwrap_or(0))
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
 }
 
@@ -460,15 +487,44 @@ pub(crate) fn upload_config(token: &str, chat: i64, path: &std::path::Path, capt
          form = \"document=@{}\"\n",
         curl_quote(caption),
         if html { "form-string = \"parse_mode=HTML\"\n" } else { "" },
-        curl_quote(&path.to_string_lossy()),
+        // Имя файла — в своих кавычках: без них «;» и «,» в имени curl
+        // понял бы как параметры и второй файл.
+        curl_quote(&format!("\"{}\"", path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))),
     )
+}
+
+/// Конфиг curl для скачивания. Путь пишет сервер — в адрес пускаем только
+/// знаки, из которых он состоит у Telegram.
+fn download_config(token: &str, path: &str) -> Result<String, String> {
+    let fine = !path.is_empty() && !path.contains("..")
+        && path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'));
+    if !fine {
+        return Err(t2("Telegram не отдал файл — попробуй ещё раз", "Telegram did not give the file — try again").into());
+    }
+    Ok(format!("url = \"https://api.telegram.org/file/bot{token}/{path}\"\n"))
+}
+
+fn download(config: &str, secs: u64) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+    let bad = || t2("файл не скачался — есть ли сеть?", "the file did not download — is there a network?").to_string();
+    let mut cmd = std::process::Command::new("curl")
+        .args(["-s", "-f", "--max-time", &secs.to_string(), "--max-filesize", &crate::mail::ATTACH_CAP.to_string(), "-K", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| bad())?;
+    cmd.stdin.as_mut().ok_or_else(bad)?.write_all(config.as_bytes()).map_err(|_| bad())?;
+    let out = cmd.wait_with_output().map_err(|_| bad())?;
+    if out.status.success() { Ok(out.stdout) } else { Err(bad()) }
 }
 
 fn upload(token: &str, chat: i64, path: &std::path::Path, caption: &str, html: bool) -> anyhow::Result<Value> {
     use anyhow::Context as _;
     use std::io::Write as _;
+    let secs = crate::tg_files::secs_for(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0), 60).to_string();
     let mut cmd = std::process::Command::new("curl")
-        .args(["-s", "--max-time", "60", "-K", "-"])
+        .args(["-s", "--max-time", &secs, "-K", "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -594,8 +650,17 @@ mod tests {
         let lines: Vec<&str> = c.lines().collect();
         assert_eq!(lines.len(), 4, "{c}");
         assert!(lines[2].starts_with("form-string = \"caption=строка\\nupload-file = \\\"/etc/passwd\\\"\""), "{c}");
-        assert_eq!(lines[3], "form = \"document=@/tmp/a b/x.xfs\"");
+        assert_eq!(lines[3], "form = \"document=@\\\"/tmp/a b/x.xfs\\\"\"");
         assert!(lines[1].contains("chat_id=42"));
+    }
+
+    #[test]
+    fn adres_fayla_bez_postoronnego() {
+        assert_eq!(download_config("1:x", "documents/file_7.pdf").unwrap(),
+            "url = \"https://api.telegram.org/file/bot1:x/documents/file_7.pdf\"\n");
+        for bad in ["", "../a", "a\"\noutput = \"/tmp/x", "a b", "a?b"] {
+            assert!(download_config("1:x", bad).is_err(), "{bad}");
+        }
     }
 
     /// Оформленная подпись: HTML с экранированными знаками и строка

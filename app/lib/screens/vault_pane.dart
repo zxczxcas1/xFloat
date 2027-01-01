@@ -3,11 +3,11 @@
 // Функционал настоящий: показ с TTL, копирование демоном, запуск программ.
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 
 import '../platform.dart' as plat;
 import '../tabs.dart';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_model.dart';
@@ -65,6 +65,139 @@ class _VaultPaneState extends State<VaultPane> {
   /// Якорь кнопки «Бэкап под фразой» — по нему открываем её меню под
   /// кнопкой, чтобы сама кнопка была обычной Btn, как соседи в шапке.
   final GlobalKey _backupBtnKey = GlobalKey();
+
+  final _findCtrl = TextEditingController();
+  final _findFocus = FocusNode(debugLabel: 'vault-find');
+  final _listCtrl = ScrollController();
+  /// Выбранная строка — метка [recCardKey]. Её действия зовут клавиши:
+  /// Enter — пароль в буфер, Cmd/Ctrl+Enter — главное действие («Войти»).
+  /// null или строка, которой в списке уже нет, — первая в списке.
+  String? _sel;
+  /// Строки в порядке показа — по ним ходят стрелки. Пересобирается при
+  /// каждой отрисовке списка.
+  List<String> _order = const [];
+  final _rowKeys = <String, GlobalKey<_RowState>>{};
+
+  GlobalKey<_RowState> _gk(String id) =>
+      _rowKeys.putIfAbsent(id, () => GlobalKey<_RowState>(debugLabel: id));
+
+  /// Какая строка выбрана сейчас на деле.
+  String? get _selNow =>
+      _order.contains(_sel) ? _sel : (_order.isEmpty ? null : _order.first);
+
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_hotkey);
+  }
+
+  @override
+  void dispose() {
+    HardwareKeyboard.instance.removeHandler(_hotkey);
+    _findCtrl.dispose();
+    _findFocus.dispose();
+    _listCtrl.dispose();
+    super.dispose();
+  }
+
+  /// Cmd+F (macOS) или Ctrl+F — курсор в поиск, где бы он ни был. Ловим
+  /// на уровне окна: после щелчка по кнопке фокуса может не быть нигде.
+  /// Пока поверх открыта шторка или диалог, сочетание не наше.
+  bool _hotkey(KeyEvent e) {
+    if (e is! KeyDownEvent || e.logicalKey != LogicalKeyboardKey.keyF) return false;
+    final kb = HardwareKeyboard.instance;
+    if (!(Platform.isMacOS ? kb.isMetaPressed : kb.isControlPressed)) return false;
+    if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return false;
+    _findFocus.requestFocus();
+    _findCtrl.selection =
+        TextSelection(baseOffset: 0, extentOffset: _findCtrl.text.length);
+    return true;
+  }
+
+  /// Клавиши списка работают, пока курсор в поиске: стрелки ходят по
+  /// строкам, Enter копирует пароль выбранной, с Cmd/Ctrl — входит.
+  /// В другом месте (открытое меню, поле шторки) клавиши не трогаем.
+  KeyEventResult _onKey(FocusNode node, KeyEvent e) {
+    if (e is KeyUpEvent || !_findFocus.hasFocus) return KeyEventResult.ignored;
+    final k = e.logicalKey;
+    if (k == LogicalKeyboardKey.arrowDown || k == LogicalKeyboardKey.arrowUp) {
+      _move(k == LogicalKeyboardKey.arrowDown ? 1 : -1);
+      return KeyEventResult.handled;
+    }
+    if (e is KeyRepeatEvent) return KeyEventResult.ignored;
+    if (k == LogicalKeyboardKey.enter || k == LogicalKeyboardKey.numpadEnter) {
+      final kb = HardwareKeyboard.instance;
+      _rowDo(enter: kb.isMetaPressed || kb.isControlPressed);
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.escape && _findCtrl.text.isNotEmpty) {
+      _setQuery('');
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  /// Строка целиком в видимой части списка.
+  bool _rowSeen(BuildContext c) {
+    final box = c.findRenderObject(), view = Scrollable.maybeOf(c)?.context.findRenderObject();
+    if (box is! RenderBox || view is! RenderBox || !box.attached || !view.attached) return false;
+    final top = box.localToGlobal(Offset.zero, ancestor: view).dy;
+    return top > -1 && top + box.size.height < view.size.height + 1;
+  }
+
+  void _move(int d) {
+    if (_order.isEmpty) return;
+    final i = _order.indexOf(_selNow ?? '');
+    final j = (i + d).clamp(0, _order.length - 1);
+    setState(() => _sel = _order[j]);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // Первая строка — вместе с шапкой раздела над ней.
+      if (j == 0 && _listCtrl.hasClients) {
+        _listCtrl.jumpTo(0);
+        return;
+      }
+      final c = _rowKeys[_order[j]]?.currentContext;
+      if (c == null) {
+        // Выбранную строку увели далеко колесом — она не построена:
+        // прыгаем примерно к ней, точно встанет следующим кадром.
+        if (!_listCtrl.hasClients) return;
+        _listCtrl.jumpTo(_listCtrl.position.maxScrollExtent * j / _order.length);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final c2 = mounted ? _rowKeys[_order.elementAtOrNull(j)]?.currentContext : null;
+          if (c2 != null) Scrollable.ensureVisible(c2, alignment: 0.5);
+        });
+        return;
+      }
+      Scrollable.ensureVisible(c,
+          duration: const Duration(milliseconds: 120),
+          alignmentPolicy: d > 0
+              ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
+              : ScrollPositionAlignmentPolicy.keepVisibleAtStart);
+    });
+  }
+
+  /// Действие выбранной строки с клавиатуры. Строка за краем прокрутки —
+  /// сначала показываем её и ничего не делаем: скопировать пароль записи,
+  /// которой человек не видит, хуже, чем не скопировать.
+  void _rowDo({required bool enter}) {
+    final st = _rowKeys[_selNow]?.currentState;
+    if (st == null || !_rowSeen(st.context)) {
+      _move(0);
+      return;
+    }
+    enter ? st.runMain() : st.copyMain();
+  }
+
+  /// Новый запрос поиска: и в поле, и в списке; выбор — снова первая строка.
+  void _setQuery(String v) {
+    if (_findCtrl.text != v) _findCtrl.text = v;
+    setState(() {
+      _q = v;
+      _sel = null;
+    });
+    if (_listCtrl.hasClients) _listCtrl.jumpTo(0);
+  }
 
   void refresh() => setState(() {});
 
@@ -175,6 +308,8 @@ class _VaultPaneState extends State<VaultPane> {
     final t = Theme.of(context).extension<Tk>()!;
     final all = widget.model.records;
     final list = _filtered();
+    // Порядок строк соберёт _rows; пустой список — и ходить не по чему.
+    _order = const [];
 
     // Потолок ширины у всей колонки, а не у карточки.
     //
@@ -189,9 +324,13 @@ class _VaultPaneState extends State<VaultPane> {
     return LayoutBuilder(builder: (context, cs) {
       final side = widget.compact ? 13.0 : 18.0;
       const extra = 0.0;
-      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      return Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: _onKey,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Padding(
-        padding: EdgeInsets.fromLTRB(side, 18, side + extra, 10),
+        padding: EdgeInsets.fromLTRB(side, widget.compact ? 12 : 16, side + extra, 2),
         child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
@@ -216,12 +355,13 @@ class _VaultPaneState extends State<VaultPane> {
           )
         else
         Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-          Text(tr('tab_res'), style: ui(t, widget.compact ? 20 : 22, weight: 600)),
+          Text(tr('tab_res'), style: ui(t, widget.compact ? 18 : 22, weight: 600)),
           const SizedBox(width: 10),
           Padding(
             padding: const EdgeInsets.only(top: 4),
             child: Text(
-                _q.isEmpty && _tagFilter.isEmpty && _kind == null && _folder.isEmpty && !_attn
+                // Любой фильтр сузил список — говорим «N из M».
+                list.length == all.length
                     ? '${all.length}'
                     : '${list.length} ${tr('of')} ${all.length}',
                 style: ui(t, 12.5, color: t.ink3)),
@@ -286,15 +426,23 @@ class _VaultPaneState extends State<VaultPane> {
             ]),
           ),
         ],
-        const SizedBox(height: 12),
-        FindField(hint: tr('find_hint'), onChanged: (v) => setState(() => _q = v)),
         const SizedBox(height: 10),
+        // Курсор в поиске сразу, как показали экран: открыл окно — печатай.
+        FindField(
+            hint: tr('find_hint'),
+            controller: _findCtrl,
+            focusNode: _findFocus,
+            autofocus: true,
+            trail: Platform.isMacOS ? 'Cmd+F' : 'Ctrl+F',
+            onChanged: _setQuery),
+        const SizedBox(height: 8),
         _filters(t, all),
         ]),
       ),
       Expanded(
         child: ListView(
-          padding: EdgeInsets.fromLTRB(side, 2, side + extra, 26),
+          controller: _listCtrl,
+          padding: EdgeInsets.fromLTRB(side, 0, side + extra, 12),
           children: [
         if (all.any((r) => r.legacyPasskey)) ...[
           const SizedBox(height: 12),
@@ -319,8 +467,6 @@ class _VaultPaneState extends State<VaultPane> {
             ]),
           ),
         ],
-        const SizedBox(height: 12),
-
         // ── список ──
         // Пустой Vault и «поиск ничего не дал» — РАЗНЫЕ новости.
         //
@@ -351,21 +497,35 @@ class _VaultPaneState extends State<VaultPane> {
               Text(tr('nothing_s'),
                   style: ui(t, 11.5, color: t.ink3), textAlign: TextAlign.center),
               const SizedBox(height: 10),
-              Btn(tr('nothing_reset'), onTap: () => setState(() {
-                    _q = '';
-                    _tagFilter.clear();
-                  })),
+              // И само поле поиска: прежде запрос сбрасывался, а текст
+              // в поле оставался — список «все», а в поиске ещё слово.
+              Btn(tr('nothing_reset'), onTap: () {
+                _tagFilter.clear();
+                // Кнопка обещает «все» — снимаем и остальные отборы.
+                _kind = null;
+                _folder = const [];
+                _attn = _unchecked = _due = false;
+                _hostGroup = null;
+                _setQuery('');
+              }),
             ]),
           )
-        else ...[
-          if (_kind == null && _q.isEmpty && !_attn && !_due && _hostGroup == null && _tagFilter.isEmpty)
-            ..._top(t, all),
-          ..._grouped(list, t),
-        ],
+        else
+          ..._rows(t, all, list),
           ],
         ),
       ),
-      ]);
+      // Подсказка клавиш — одной строкой под списком.
+      Container(
+        margin: EdgeInsets.symmetric(horizontal: side),
+        padding: const EdgeInsets.symmetric(vertical: 7),
+        decoration: BoxDecoration(border: Border(top: BorderSide(color: t.lineSoft))),
+        child: Text(trs('v2_keys_hint', Platform.isMacOS ? 'Cmd' : 'Ctrl'),
+            maxLines: 1, overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center, style: mono(t, 10.5, color: t.ink3)),
+      ),
+      ]),
+      );
     });
   }
 
@@ -386,34 +546,24 @@ class _VaultPaneState extends State<VaultPane> {
     final attn = all.where((r) => !r.service && recFlags(widget.model, r).isNotEmpty).length;
     final unchecked = all.where((r) => !r.service && !r.verifiedFresh).length;
     final due = all.where((r) => !r.service && r.dueSoon).length;
-    // Папки — деревом: на корне верхние, в открытой — её вложенные со
-    // счётом; путь назад — сами части пути. Одна папка на корне без
+    // Папки — деревом в выпадающем списке. Одна папка на корне без
     // вложенных — фильтр ни о чём, его не показываем.
-    final kids = folderKids(paths, _folder);
-    final kidList = kids.keys.toList()..sort((a, b) => kids[b]!.compareTo(kids[a]!));
-    final tops = _folder.isEmpty ? kids : folderKids(paths, const []);
+    final tops = folderKids(paths, const []);
     final showFolders = _folder.isNotEmpty || tops.length > 1 ||
         (tops.length == 1 && folderKids(paths, [tops.keys.single]).isNotEmpty);
-    // «Требует внимания» и «Не проверено» — отметки, а не папки.
+    // «Внимание» и «Не проверено» — отметки, а не папки.
     final marks = <Widget>[
-      if (attn > 0) ...[
-        const SizedBox(width: 6),
+      if (attn > 0)
         FChip('${tr('v2_attn')} $attn', _attn, warn: true,
             onTap: () => setState(() => _attn = !_attn)),
-      ],
-      if (unchecked > 0) ...[
-        const SizedBox(width: 6),
-        FChip('${tr('ver_unchecked')} $unchecked', _unchecked, icon: 'check',
+      if (unchecked > 0)
+        FChip('${tr('ver_unchecked')} $unchecked', _unchecked,
             onTap: () => setState(() => _unchecked = !_unchecked)),
-      ],
       // Только когда есть что сменить: пустой чип — шум в ряду.
-      if (due > 0 || _due) ...[
-        const SizedBox(width: 6),
+      if (due > 0 || _due)
         FChip('${tr('v_due')} $due', _due, icon: 'rotate', warn: true,
             onTap: () => setState(() => _due = !_due)),
-      ],
     ];
-    final marksInline = showFolders && (!widget.compact || (_folder.isEmpty && marks.length <= 2));
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
         FChip(tr('v2_all'), _kind == null, onTap: () => setState(() => _kind = null)),
@@ -433,61 +583,27 @@ class _VaultPaneState extends State<VaultPane> {
           ),
         ),
       ]),
-      // Папки — двумя строками. Первая — где мы: «Все папки › Проекты ›
-      // Сервисы», части пути — ссылки наверх, рядом «Переименовать».
-      // Вторая — «Внутри:» и вложенные папки со счётом; нет вложенных —
-      // нет и строки. Прежде путь и вложенные шли одним рядом чипов, и
-      // было непонятно, где кончается одно и начинается другое.
-      if (showFolders) ...[
-        const SizedBox(height: 10),
-        Row(children: [
-          // Отметки — справа на строке пути, если там есть место; в узком
-          // окне внутри папки место занято «Переименовать» — тогда ниже.
-          Expanded(
-            child: FolderPath(_folder, root: tr('fold_all'),
-                onUp: (p) => setState(() => _folder = p)),
-          ),
-          if (_folder.isNotEmpty) ...[
-            const SizedBox(width: 6),
-            Btn(tr(widget.compact ? 'rename' : 'fold_rename'), icon: 'pencil', quiet: true,
-                onTap: () => _renameFolder(_folder)),
-          ],
-          if (marksInline) ...marks,
-        ]),
-      ],
-      // Вложенные — переносом, а не прокруткой: спрятанная за край
-      // папка всё равно что её нет.
-      if (showFolders && kidList.isNotEmpty) ...[
+      if (showFolders || marks.isNotEmpty) ...[
         const SizedBox(height: 6),
-        Wrap(spacing: 4, runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center, children: [
-          Padding(
-            padding: const EdgeInsets.only(right: 2),
-            child: Text(tr('fold_inside'), style: ui(t, fMeta, color: t.ink3)),
-          ),
-          for (final k in kidList) _folderChip(t, [..._folder, k], k, kids[k]!),
+        // Переносом, а не обрезкой: в самом узком окне три отметки и папка
+        // в ряд не помещаются, а спрятанная за край — всё равно что её нет.
+        Wrap(spacing: 6, runSpacing: 6, children: [
+          if (showFolders)
+            _FolderDd(
+              paths: paths,
+              at: _folder,
+              onPick: (p) => setState(() {
+                _folder = p;
+                _sel = null;
+              }),
+              onRename: _renameFolder,
+              compact: widget.compact,
+            ),
+          ...marks,
         ]),
-      ],
-      // Иначе — своей строкой справа.
-      if (!marksInline && marks.isNotEmpty) ...[
-        const SizedBox(height: 6),
-        // Переносом, а не обрезкой: в узком окне три отметки в ряд не
-        // помещаются, а спрятанная за край — всё равно что её нет.
-        Wrap(alignment: WrapAlignment.end, runSpacing: 6, children: marks),
       ],
     ]);
   }
-
-  /// Чип вложенной папки: нажатие — войти в неё. Правый щелчок или
-  /// долгое нажатие — переименовать сразу, не заходя (то же делает
-  /// видимая кнопка «Переименовать» у пути).
-  Widget _folderChip(Tk t, List<String> path, String label, int n) =>
-      GestureDetector(
-        onSecondaryTap: () => _renameFolder(path),
-        onLongPress: () => _renameFolder(path),
-        child: FChip('$label $n', false, quiet: true, icon: 'folder',
-            onTap: () => setState(() => _folder = path)),
-      );
 
   /// «Переименовать папку»: новый путь целиком — так папку можно и
   /// переложить в другую («Работа/Серверы» → «Работа/Demo/Прод»).
@@ -528,46 +644,63 @@ class _VaultPaneState extends State<VaultPane> {
     }
   }
 
-  /// Верх главного экрана: избранное плитками, недавние, группы.
-  List<Widget> _top(Tk t, List<VaultRecord> all) {
-    final favs = [for (final r in all) if (widget.settings.favorites.contains(r.name)) r];
-    final recent = [for (final r in all) if (r.used > 0 && !r.service) r]
-      ..sort((a, b) => b.used.compareTo(a.used));
-    final groups = <String, int>{};
-    for (final r in all) {
-      if (r.service) continue;
-      final h = recHost(r);
-      if (h.isNotEmpty) groups[h] = (groups[h] ?? 0) + 1;
-    }
-    final gl = groups.keys.where((h) => groups[h]! >= 2).toList()
-      ..sort((a, b) => groups[b]!.compareTo(groups[a]!));
+  List<Widget> _rows(Tk t, List<VaultRecord> all, List<VaultRecord> list) {
+    final order = <String>[];
+    final make = <Widget Function(String? sel)>[];
     var n = 0;
-    return [
-      if (favs.isNotEmpty) ...[
-        SecHead(tr('v2_fav'), icon: 'star', count: favs.length),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            for (final r in favs)
-              Padding(
-                key: ValueKey('fav:${r.name}'),
-                padding: const EdgeInsets.only(right: 8),
-                child: _Row(model: widget.model, settings: widget.settings, r: r,
-                    index: n++, compact: widget.compact, tile: true, onFav: () => setState(() {})),
-              ),
-          ]),
-        ),
-      ],
-      if (recent.isNotEmpty) ...[
-        SecHead(tr('v2_recent'), icon: 'clock', count: math.min(4, recent.length)),
-        for (final r in recent.take(4))
-          _Row(key: ValueKey(recCardKey(r.name, used: true)),
-              model: widget.model, settings: widget.settings, r: r, index: n++,
-              compact: widget.compact, showUsed: true, onFav: () => setState(() {})),
-      ],
-      if (gl.isNotEmpty) ...[
-        SecHead(tr('v2_groups'), icon: 'folder', count: gl.length),
-        SingleChildScrollView(
+    void head(Widget w) => make.add((_) => w);
+    // Раздел строк: у последней нет разделительной линии снизу.
+    void rows(List<VaultRecord> recs, {bool fav = false, bool used = false, String? kind}) {
+      for (final (i, r) in recs.indexed) {
+        final id = recCardKey(r.name, used: used, fav: fav);
+        final index = n++;
+        final last = i == recs.length - 1;
+        order.add(id);
+        make.add((sel) => _Row(
+            key: _gk(id),
+            model: widget.model, settings: widget.settings, r: r, index: index,
+            compact: widget.compact, fav: fav, showUsed: used, kind: kind, last: last,
+            selected: sel == id,
+            onSelect: () {
+              if (_sel != id) setState(() => _sel = id);
+            },
+            onFav: () => setState(() {})));
+      }
+    }
+
+    // Верх главного экрана — только без фильтров и поиска. Папка и «Не
+    // проверено» — тоже фильтры: пока «Избранное» было плитками-ярлыками,
+    // оно стояло и над открытой папкой; строками оно читалось бы как её
+    // содержимое, хотя лежит в других папках.
+    if (_kind == null && _q.isEmpty && !_attn && !_due && !_unchecked && _folder.isEmpty &&
+        _hostGroup == null && _tagFilter.isEmpty) {
+      final favNames = widget.settings.favorites;
+      final favs = [for (final r in all) if (favNames.contains(r.name)) r];
+      // Избранное стоит строкой выше — в «Недавних» его не повторяем.
+      final recent = [
+        for (final r in all)
+          if (r.used > 0 && !r.service && !favNames.contains(r.name)) r
+      ]..sort((a, b) => b.used.compareTo(a.used));
+      final groups = <String, int>{};
+      for (final r in all) {
+        if (r.service) continue;
+        final h = recHost(r);
+        if (h.isNotEmpty) groups[h] = (groups[h] ?? 0) + 1;
+      }
+      final gl = groups.keys.where((h) => groups[h]! >= 2).toList()
+        ..sort((a, b) => groups[b]!.compareTo(groups[a]!));
+      if (favs.isNotEmpty) {
+        head(_Sec(tr('v2_fav'), count: favs.length));
+        rows(favs, fav: true);
+      }
+      if (recent.isNotEmpty) {
+        final top = recent.take(4).toList();
+        head(_Sec(tr('v2_recent'), count: top.length));
+        rows(top, used: true);
+      }
+      if (gl.isNotEmpty) {
+        head(_Sec(tr('v2_groups'), count: gl.length));
+        head(SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(children: [
             for (final h in gl)
@@ -577,9 +710,50 @@ class _VaultPaneState extends State<VaultPane> {
                     onTap: () => setState(() => _hostGroup = h)),
               ),
           ]),
-        ),
-      ],
-    ];
+        ));
+      }
+    }
+
+    final (work, svc) = splitService(list);
+    // Порядок групп: сперва известные категории, потом — ЧУЖИЕ.
+    //
+    // Раньше перебирались только ключи справочника, и запись с чужой
+    // категорией не попадала никуда. Она есть в Vault, счётчик её
+    // считает, поиск её находит — а в списке по категориям её нет.
+    // Такое бывает после переноса или синка с машины, где справочники
+    // другие: записи приезжают раньше словарей. Молча прятать запись с
+    // секретом — худший исход из возможных, поэтому показываем её
+    // отдельной группой под тем именем категории, которое в ней
+    // записано (catMeta для неизвестного id отдаёт сам id).
+    for (final id in groupIdsFor(work)) {
+      final items = [for (final r in work) if (r.category == id) r];
+      if (items.isEmpty) continue;
+      final closed = _closed.contains(id);
+      head(GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => setState(() => closed ? _closed.remove(id) : _closed.add(id)),
+        child: _Sec(catMeta(id).name, count: items.length, chev: closed ? 0 : .25),
+      ));
+      if (!closed) rows(items, kind: _kind);
+    }
+    // Служебные — последними и свёрнутыми: токены синка, бота,
+    // обновлений. Не спрятаны, а убраны с дороги: секрет, которого нет
+    // в списке вовсе, был бы сюрпризом при переносе или конфликте.
+    if (svc.isNotEmpty) {
+      head(GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => setState(() => _svcOpen = !_svcOpen),
+        child: _Sec(tr('svc_grp'), count: svc.length, chev: _svcOpen ? .25 : 0),
+      ));
+      if (_svcOpen) rows(svc, kind: _kind);
+    }
+
+    _order = order;
+    // Ключи строк, которых больше нет, не копим.
+    final live = order.toSet();
+    _rowKeys.removeWhere((id, _) => !live.contains(id));
+    final sel = _selNow;
+    return [for (final f in make) f(sel)];
   }
 
   /// Меню «Ещё» под кнопкой: всё, что раньше стояло пятью значками.
@@ -626,57 +800,6 @@ class _VaultPaneState extends State<VaultPane> {
       case 'dicts':
         await _editDictionaries(context);
     }
-  }
-
-  List<Widget> _grouped(List<VaultRecord> list, Tk t) {
-    final out = <Widget>[];
-    var n = 0;
-    final (work, svc) = splitService(list);
-    final list2 = work;
-    // Порядок групп: сперва известные категории, потом — ЧУЖИЕ.
-    //
-    // Раньше перебирались только ключи справочника, и запись с чужой
-    // категорией не попадала никуда. Она есть в Vault, счётчик её
-    // считает, поиск её находит — а в списке по категориям её нет.
-    // Такое бывает после переноса или синка с машины, где справочники
-    // другие: записи приезжают раньше словарей. Молча прятать запись с
-    // секретом — худший исход из возможных, поэтому показываем её
-    // отдельной группой под тем именем категории, которое в ней
-    // записано (catMeta для неизвестного id отдаёт сам id).
-    for (final id in groupIdsFor(list2)) {
-      final items = [for (final r in list2) if (r.category == id) r];
-      if (items.isEmpty) continue;
-      final meta = catMeta(id);
-      final closed = _closed.contains(id);
-      out.add(GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => closed ? _closed.remove(id) : _closed.add(id)),
-        child: SecHead(meta.name, icon: _catIcons[id] ?? 'key', count: items.length,
-            chev: closed ? 0 : .25),
-      ));
-      if (!closed) {
-        for (final r in items) {
-          out.add(_Row(key: ValueKey(recCardKey(r.name)), model: widget.model, settings: widget.settings, r: r, index: n++, compact: widget.compact, kind: _kind, onFav: () => setState(() {})));
-        }
-      }
-    }
-    // Служебные — последними и свёрнутыми: токены синка, бота,
-    // обновлений. Не спрятаны, а убраны с дороги: секрет, которого нет
-    // в списке вовсе, был бы сюрпризом при переносе или конфликте.
-    if (svc.isNotEmpty) {
-      out.add(GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => _svcOpen = !_svcOpen),
-        child: SecHead(tr('svc_grp'), icon: 'sliders', count: svc.length,
-            chev: _svcOpen ? .25 : 0),
-      ));
-      if (_svcOpen) {
-        for (final r in svc) {
-          out.add(_Row(key: ValueKey(recCardKey(r.name)), model: widget.model, settings: widget.settings, r: r, index: n++, compact: widget.compact, kind: _kind, onFav: () => setState(() {})));
-        }
-      }
-    }
-    return out;
   }
 
   /// Импорт .p12 в Vault: выбираем файл, спрашиваем имя записи и пароль
@@ -1310,6 +1433,142 @@ class _MiniX extends StatelessWidget {
   }
 }
 
+/// Шапка раздела списка: подпись в разрядку и счётчик. Плотнее общей
+/// [SecHead] (12 сверху и 4 снизу против 16 и 8) и без значка: в списке
+/// их по три-пять на экран, и каждая лишняя строка высоты — это запись,
+/// которая не влезла. Стрелка — только у разделов, которые сворачиваются.
+class _Sec extends StatelessWidget {
+  final String label;
+  final int count;
+  final double? chev;
+  const _Sec(this.label, {required this.count, this.chev});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).extension<Tk>()!;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(2, 12, 2, 4),
+      child: Row(children: [
+        if (chev != null) ...[
+          AnimatedRotation(turns: chev!, duration: const Duration(milliseconds: 220),
+              child: Ic('chev', kIcMeta, t.ink3)),
+          const SizedBox(width: 6),
+        ],
+        Flexible(
+          child: Text(label.toUpperCase(), maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: lbl(t)),
+        ),
+        const SizedBox(width: 7),
+        Text('$count', style: mono(t, 10.5, color: t.ink3)),
+      ]),
+    );
+  }
+}
+
+/// Папки выпадающим списком: «Все папки ▾», в меню — дерево со счётом.
+///
+/// Прежде папки стояли в шапке двумя строками: путь «Все папки › Работа»
+/// и ряд «Внутри: …». Теперь одна кнопка в ряду отметок: нажал — видишь
+/// всё дерево разом, выбрал — список сузился, кнопка названа папкой.
+class _FolderDd extends StatelessWidget {
+  /// Пути папок всех записей (с повторами — по ним идёт счёт).
+  final List<String> paths;
+  /// Открытая папка; пусто — все.
+  final List<String> at;
+  final ValueChanged<List<String>> onPick;
+  final ValueChanged<List<String>> onRename;
+  /// Узкое окно: без значка папки — тогда кнопка и обе отметки («Внимание»,
+  /// «Не проверено») встают в один ряд при 420 точках, а не в два.
+  final bool compact;
+  const _FolderDd(
+      {required this.paths, required this.at, required this.onPick, required this.onRename,
+      this.compact = false});
+
+  /// Дерево папок плоским списком: (путь, сколько записей). На каждом
+  /// уровне — по убыванию счёта, как было в ряду «Внутри».
+  List<(List<String>, int)> _tree(List<String> from) {
+    final kids = folderKids(paths, from);
+    final names = kids.keys.toList()..sort((a, b) => kids[b]!.compareTo(kids[a]!));
+    return [
+      for (final k in names) ...[
+        ([...from, k], kids[k]!),
+        ..._tree([...from, k]),
+      ],
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).extension<Tk>()!;
+    final on = at.isNotEmpty;
+    final fg = on ? t.acc : t.ink2;
+    Widget item(List<String> path, String text, {int? n, String icon = 'folder',
+            bool mark = false, VoidCallback? onTap}) =>
+        MenuItemButton(
+          style: ddItemStyle(t),
+          onPressed: onTap ?? () => onPick(path),
+          child: Row(children: [
+            Ic('check', 13, mark ? t.acc : Colors.transparent),
+            SizedBox(width: 9 + 14.0 * (path.isEmpty ? 0 : path.length - 1)),
+            Ic(icon, chipIcon, mark ? t.acc : t.ink3),
+            const SizedBox(width: 7),
+            Text(text, style: ui(t, 12.5, color: mark ? t.acc : t.ink2)),
+            if (n != null) ...[
+              const SizedBox(width: 7),
+              Text('$n', style: ui(t, 11.5, color: t.ink3)),
+            ],
+          ]),
+        );
+    return MenuAnchor(
+      alignmentOffset: const Offset(0, 6),
+      style: ddMenuStyle(t),
+      menuChildren: [
+        item(const [], tr('fold_all'), mark: !on),
+        for (final (path, n) in _tree(const []))
+          item(path, path.last, n: n, mark: on && path.join('/') == at.join('/')),
+        // Переименовать можно открытую папку — тем же листом, что и раньше.
+        if (on) ...[
+          Container(height: 1, margin: const EdgeInsets.symmetric(vertical: 4), color: t.lineSoft),
+          item(const [], tr('fold_rename'), icon: 'pencil', onTap: () => onRename(at)),
+        ],
+      ],
+      builder: (context, controller, _) => Tooltip(
+        message: on ? at.join(' › ') : '',
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: () => controller.isOpen ? controller.close() : controller.open(),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              height: kCtlH,
+              padding: const EdgeInsets.symmetric(horizontal: chipPadH),
+              decoration: BoxDecoration(
+                color: on ? t.acc.withValues(alpha: .16) : t.surf2.withValues(alpha: .6),
+                borderRadius: BorderRadius.circular(chipRadius),
+                border: Border.all(color: on ? t.acc.withValues(alpha: .6) : t.lineSoft),
+              ),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                if (!compact) ...[
+                  Ic('folder', chipIcon, fg),
+                  const SizedBox(width: 6),
+                ],
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 150),
+                  child: Text(on ? at.last : tr('fold_all'),
+                      maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: ui(t, chipFont, weight: on ? 600 : 400, color: fg)),
+                ),
+                const SizedBox(width: 5),
+                RotatedBox(quarterTurns: 1, child: Ic('chev', 10, on ? fg : t.ink3)),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 // ── строка ресурса ──────────────────────────────────────────────────────
 
 const _catIcons = {
@@ -1331,17 +1590,25 @@ class _Row extends StatefulWidget {
   final VaultRecord r;
   final int index;
   final bool compact;
-  /// Вид плиткой (избранное) вместо строки.
-  final bool tile;
+  /// Строка раздела «Избранное»: у неё своя метка раскрытой карточки.
+  final bool fav;
   /// Показать во второй строке, когда пользовались (раздел «Недавние»).
   final bool showUsed;
   /// Выбранный фильтр типа входа: строка ведёт именно этим входом.
   final String? kind;
   /// Звезду переключили — экрану перерисовать раздел «Избранное».
   final VoidCallback? onFav;
+  /// Последняя в своём разделе — без разделительной линии снизу.
+  final bool last;
+  /// Выбрана (стрелками или щелчком): золотая рамка и золотая «Войти» —
+  /// одна на весь экран. Её действия зовут Enter и Cmd/Ctrl+Enter.
+  final bool selected;
+  /// Строку нажали — экрану запомнить её выбранной.
+  final VoidCallback? onSelect;
   const _Row({super.key, required this.model, required this.settings, required this.r,
       required this.index, required this.compact,
-      this.tile = false, this.showUsed = false, this.kind, this.onFav});
+      this.fav = false, this.showUsed = false, this.kind, this.onFav,
+      this.last = false, this.selected = false, this.onSelect});
 
   @override
   State<_Row> createState() => _RowState();
@@ -1354,9 +1621,10 @@ class _RowState extends State<_Row> {
   int _codeLeft = 0;
   Timer? _codeTick;
 
-  /// Своя метка в [openCard]: раздел «Недавние» и общий список держат
-  /// одну запись дважды — раскрываться должна та, что нажали.
-  String get _cardKey => recCardKey(widget.r.name, used: widget.showUsed);
+  /// Своя метка в [openCard]: «Избранное», «Недавние» и общий список
+  /// держат одну запись до трёх раз — раскрываться должна та, что нажали.
+  String get _cardKey =>
+      recCardKey(widget.r.name, used: widget.showUsed, fav: widget.fav);
 
   void _syncOpen() {
     final mine = openCard.value == _cardKey;
@@ -1389,7 +1657,7 @@ class _RowState extends State<_Row> {
   @override
   void didUpdateWidget(_Row old) {
     super.didUpdateWidget(old);
-    if (old.r.name != widget.r.name || old.showUsed != widget.showUsed) {
+    if (old.r.name != widget.r.name || old.showUsed != widget.showUsed || old.fav != widget.fav) {
       _codeTick?.cancel();
       _codeTick = null;
       _code = null;
@@ -2041,51 +2309,31 @@ class _RowState extends State<_Row> {
 
   String _usedAgo() => widget.r.used > 0 ? '${tr('v2_used')} ${_ago(widget.r.used)}' : tr('v2_never');
 
+  /// Есть ли у главного входа пароль, который можно положить в буфер.
+  bool get _canCopy => _mainAcc?.hasPass ?? widget.r.hasPass;
+
+  /// Пароль главного входа — в буфер: тихий значок в строке и Enter.
+  /// Критичная запись спросит PIN и касание, как и в карточке.
+  void copyMain() {
+    if (!_canCopy) {
+      toast(context, tr('pw_none'));
+      return;
+    }
+    final a = _mainAcc;
+    a != null ? _copyA(a) : _copy();
+  }
+
+  /// Главное действие строки («Войти» или «Копировать») — кнопка и
+  /// Cmd/Ctrl+Enter.
+  void runMain() {
+    final f = _mainOf(_mainAcc).$3;
+    f == null ? toast(context, tr('pw_none')) : f();
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).extension<Tk>()!;
-    return widget.tile ? _tileView(t) : _rowView(t);
-  }
-
-  /// Плитка избранного: значок, имя, адрес, главное действие.
-  Widget _tileView(Tk t) {
-    final (title, host) = _titleHost;
-    final main = _mainOf(_mainAcc);
-    final flags = recFlags(widget.model, widget.r);
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: main.$3,
-        onSecondaryTapDown: (d) => _rowMenu(context, d.globalPosition),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          width: 150,
-          padding: const EdgeInsets.fromLTRB(11, 10, 11, 10),
-          decoration: glassDeco(t, hover: _hover),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Lead(main.$2, on: true),
-              const Spacer(),
-              if (flags.isNotEmpty)
-                Container(width: 6, height: 6,
-                    decoration: BoxDecoration(color: flagLine(t, flags)!.$1, shape: BoxShape.circle)),
-            ]),
-            const SizedBox(height: 8),
-            Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: ui(t, fTitle, weight: 600)),
-            Text(host.isEmpty ? catMeta(widget.r.category).name : host,
-                maxLines: 1, overflow: TextOverflow.ellipsis, style: ui(t, fMeta, color: t.ink3)),
-            const SizedBox(height: 8),
-            Row(children: [
-              Ic(main.$2, chipIcon, t.acc),
-              const SizedBox(width: 5),
-              Text(main.$1, style: ui(t, fMeta, weight: 600, color: t.acc)),
-            ]),
-          ]),
-        ),
-      ),
-    );
+    return _rowView(t);
   }
 
   Widget _rowView(Tk t) {
@@ -2102,6 +2350,9 @@ class _RowState extends State<_Row> {
       'none' => 'lock',
       _ => recIcon(r),
     };
+    final boxed = _open || edited;
+    final sel = widget.selected && !boxed;
+    final tintBase = t.light ? Colors.black : Colors.white;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: Duration(milliseconds: 360 + (widget.index.clamp(0, 10)) * 24),
@@ -2114,38 +2365,58 @@ class _RowState extends State<_Row> {
         child: GestureDetector(
           // Правый клик — частые действия записи, не раскрывая карточку.
           onSecondaryTapDown: (d) => _rowMenu(context, d.globalPosition),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 220),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
             curve: ease,
-            margin: const EdgeInsets.only(bottom: 6),
-            decoration: glassDeco(t, on: _open || edited, hover: _hover),
+            margin: EdgeInsets.only(top: boxed ? 3 : 0, bottom: boxed ? 3 : 0),
+            decoration: boxed
+                ? glassDeco(t, on: true)
+                : BoxDecoration(
+                    color: sel
+                        ? t.acc.withValues(alpha: .09)
+                        : tintBase.withValues(alpha: _hover ? .04 : 0),
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(
+                        color: sel ? t.acc.withValues(alpha: .45) : Colors.transparent),
+                  ),
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onTap: _toggleOpen,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),
+                onTap: () {
+                  widget.onSelect?.call();
+                  _toggleOpen();
+                },
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 43),
+                  child: Padding(
+                  padding: const EdgeInsets.fromLTRB(7, 5, 7, 5),
                   child: Row(children: [
                     Tooltip(
                       message: r.verifiedFresh ? tr('ver_tip') : '',
-                      child: Lead(lead, big: true, tint: r.verifiedFresh ? t.ok : null),
+                      child: Lead(lead, tint: r.verifiedFresh ? t.ok : null),
                     ),
-                    const SizedBox(width: 11),
+                    const SizedBox(width: 10),
                     Expanded(
-                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start, children: [
                         Row(children: [
                           Flexible(child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                              style: ui(t, fTitle, weight: 600))),
+                              style: ui(t, fBody, weight: 600))),
                           if (host.isNotEmpty) ...[
                             const SizedBox(width: 6),
                             Flexible(child: Text(host, maxLines: 1, overflow: TextOverflow.ellipsis,
-                                style: ui(t, fBody, color: t.ink3))),
+                                style: ui(t, fMeta, color: t.ink3))),
                           ],
                           if (r.crit) ...[
-                            const SizedBox(width: 6),
+                            const SizedBox(width: 5),
                             Tooltip(message: tr('v2_crit_tip'), child: Ic('touch', kIcMeta, t.acc)),
                           ],
-                          if (_fav || _hover)
+                          // Звезда: у избранной записи видна всегда, у прочих —
+                          // под мышью. В самом разделе «Избранное» она и так
+                          // сказана шапкой — там только под мышью, чтобы снять.
+                          if (_hover || (_fav && !widget.fav))
                             GestureDetector(
                               onTap: _toggleFav,
                               child: Tooltip(
@@ -2153,12 +2424,12 @@ class _RowState extends State<_Row> {
                                 child: Padding(
                                   padding: const EdgeInsets.only(left: 6),
                                   child: Text(_fav ? '★' : '☆',
-                                      style: TextStyle(fontSize: 13, color: _fav ? t.acc : t.ink3)),
+                                      style: TextStyle(fontSize: 12, height: 1.2,
+                                          color: _fav ? t.acc : t.ink3)),
                                 ),
                               ),
                             ),
                         ]),
-                        const SizedBox(height: 2),
                         Text.rich(
                           TextSpan(children: [
                             TextSpan(
@@ -2167,39 +2438,54 @@ class _RowState extends State<_Row> {
                                     // кашей: разделяем точкой.
                                     ? (user.isEmpty ? kindAddr : user.contains('@') ? '$user · $kindAddr' : '$user@$kindAddr')
                                     : (r.desc.isNotEmpty && user.isEmpty ? r.desc : (user.isEmpty ? '—' : user)),
-                                style: mono(t, fMeta, color: t.ink3)),
+                                style: mono(t, fTag, color: t.ink3)),
                             if (fl != null) ...[
-                              TextSpan(text: '  ·  ', style: ui(t, fMeta, color: t.ink3)),
+                              TextSpan(text: '  ·  ', style: ui(t, fTag, color: t.ink3)),
                               TextSpan(text: '● ', style: ui(t, 10.5, color: fl.$1)),
-                              TextSpan(text: fl.$2, style: ui(t, fMeta, weight: 600, color: fl.$1)),
+                              TextSpan(text: fl.$2, style: ui(t, fTag, weight: 600, color: fl.$1)),
                             ],
                             if (widget.showUsed)
-                              TextSpan(text: '  ·  ${_usedAgo()}', style: ui(t, fMeta, color: t.ink3)),
+                              TextSpan(text: '  ·  ${_usedAgo()}', style: ui(t, fTag, color: t.ink3)),
                           ]),
                           maxLines: 1, overflow: TextOverflow.ellipsis,
                         ),
                       ]),
                     ),
-                    const SizedBox(width: 8),
-                    // Справа у КАЖДОЙ строки одно и то же: главная кнопка
-                    // одной ширины — правый край списка ровной линией.
-                    // В раскрытой карточке она не нужна: там у каждого
-                    // входа своя.
-                    SizedBox(
-                      width: kMainW,
-                      child: _open
-                          ? Align(
-                              alignment: Alignment.centerRight,
-                              child: AnimatedRotation(turns: .25, duration: const Duration(milliseconds: 220),
-                                  child: Ic('chev', chipIcon, t.ink3)))
-                          : Btn(main.$1, icon: main.$2, solid: true, onTap: main.$3),
-                    ),
+                    const SizedBox(width: 6),
+                    // Справа — два действия: тихий значок «пароль в буфер» и
+                    // главное («Войти»). Золотая кнопка — одна на экран, у
+                    // выбранной строки: прежде их было столько же, сколько
+                    // строк. В раскрытой карточке у каждого входа свои.
+                    if (_open)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: AnimatedRotation(turns: .25, duration: const Duration(milliseconds: 220),
+                            child: Ic('chev', chipIcon, t.ink3)),
+                      )
+                    else ...[
+                      // «Копировать» главной кнопкой — второй значок не нужен.
+                      if (_canCopy && main.$2 != 'copy') ...[
+                        Btn('', icon: 'copy', tip: tr('v2_copy_pass'), quiet: true, onTap: copyMain),
+                        const SizedBox(width: 2),
+                      ],
+                      // Чем входить (браузер, терминал), в широком окне
+                      // говорит значок на кнопке; в узком место нужнее имени.
+                      Btn(main.$1, icon: widget.compact ? null : main.$2,
+                          solid: sel, onTap: main.$3),
+                    ],
                   ]),
+                ),
                 ),
               ),
               Bubble(open: _open, builder: () => _card(t)),
             ]),
           ),
+            // Линия между строками; у выбранной, раскрытой и последней в
+            // разделе её нет.
+            Container(height: 1,
+                margin: const EdgeInsets.symmetric(horizontal: 8),
+                color: boxed || sel || widget.last ? Colors.transparent : t.lineSoft),
+          ]),
         ),
       ),
     );

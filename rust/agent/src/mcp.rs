@@ -3,6 +3,59 @@
 mod remote;
 #[path = "mcp_exec.rs"]
 mod exec;
+// Обычный ssh агента — по соединению xFloat (помощник `ssh-route` и
+// посредник в этом процессе). Только unix: на Windows нет ControlMaster.
+#[cfg(unix)]
+#[path = "mcp_route.rs"]
+mod route;
+
+/// `agent ssh-route <host> <port> <user>` — помощник для `Match exec` в
+/// блоке xFloat в ~/.ssh/config. Код выхода 0 — соединение xFloat готово.
+#[cfg(unix)]
+pub fn route_cli(args: &[String]) -> i32 {
+    route::cli(args)
+}
+
+/// Имя ссылки на бинарь помощника в каталоге соединений: её зовёт
+/// `Match exec` из блока xFloat в ~/.ssh/config (app/lib/platform.dart).
+pub(crate) const ROUTE_LAUNCHER: &str = ".ssh-route";
+
+/// Поставить ссылку `~/.ssh/xfloat-cm/.ssh-route` на этот бинарь.
+///
+/// Блок в ~/.ssh/config зовёт помощника по этой ссылке, а не по пути
+/// приложения: путь у мака, пакета Linux и сборки из исходников разный,
+/// а приложение могли перенести. Ссылку обновляют служба при запуске и
+/// каждый процесс MCP. Приложение удалили — ссылка ведёт в никуда,
+/// `test -x` в блоке говорит «нет», и ssh работает как без xFloat.
+#[cfg(unix)]
+pub(crate) fn route_launcher() {
+    use crate::plat::fs::PermissionsExt;
+    let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return };
+    let dir = cm_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let link = dir.join(ROUTE_LAUNCHER);
+    if std::fs::read_link(&link).is_ok_and(|t| t == exe) {
+        return;
+    }
+    // Замена одним переименованием: ssh, читающий блок в эту секунду,
+    // видит либо старую ссылку, либо новую.
+    let tmp = dir.join(format!("{ROUTE_LAUNCHER}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    if std::os::unix::fs::symlink(&exe, &tmp).is_ok() && std::fs::rename(&tmp, &link).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Команда проверки «соединение живо после сна» (mcp_route.rs). Служба
+/// не пишет её в журнал команд агента: это не его действие.
+pub(crate) const ROUTE_PROBE_CMD: &str = ": xfloat-probe";
+
+/// Ссылки на соединения агентов в корне каталога соединений:
+/// `h-user@host:port` → сокет в каталоге агента (mcp_route.rs).
+pub(crate) const ROUTE_LINK_PREFIX: &str = "h-";
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -15,28 +68,132 @@ const PROTOCOL: &str = "2025-06-18";
 const MAX_OUT: usize = 24_000;
 
 const INSTRUCTIONS: &str = "xFloat — менеджер секретов владельца на аппаратном ключе. \
-Все правила работы и оформления записей — в справке: она придёт с первым ответом любого инструмента, \
-перечитать — xfloat_guide. Начни с xfloat_status.";
+Правила работы — в справке: короткая памятка придёт с первым ответом любого инструмента, раздел по теме — \
+с первым ответом инструмента этой темы; перечитать — xfloat_guide. Начни с xfloat_status.";
 
-/// Полная справка для агентов (`xfloat_guide`, ресурс xfloat://guide).
+/// Справка для агентов (`xfloat_guide`, ресурс xfloat://guide): сначала
+/// памятка, потом разделы по темам, каждый за строкой `<!-- topic: имя -->`.
 const GUIDE: &str = include_str!("mcp_guide.md");
 
-/// Справку в этом подключении уже показали.
-static GUIDE_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Темы справки по порядку — порядок задаёт биты «уже показано».
+const TOPICS: &[&str] = &["servers", "records", "mail", "google", "share", "people", "setup", "windows"];
 
-/// Первый ответ подключения несёт справку перед своим содержимым.
-fn with_guide(name: &str, out: &mut Value, shown: &std::sync::atomic::AtomicBool) {
+/// Что из справки в этом подключении уже показали: бит 0 — памятка,
+/// бит n+1 — тема `TOPICS[n]`.
+static GUIDE_SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn topic_mark(t: &str) -> String {
+    format!("<!-- topic: {t} -->")
+}
+
+/// Памятка — справка до первой темы. Её получает каждый агент.
+fn guide_core() -> &'static str {
+    GUIDE.split("<!-- topic: ").next().unwrap_or(GUIDE).trim_end()
+}
+
+/// Раздел справки по теме.
+fn guide_topic(t: &str) -> Option<&'static str> {
+    let from = GUIDE.find(&topic_mark(t))? + topic_mark(t).len();
+    let rest = &GUIDE[from..];
+    Some(rest.split("<!-- topic: ").next().unwrap_or(rest).trim())
+}
+
+/// Справка целиком — без служебных строк тем.
+fn guide_all() -> String {
+    let mut out = guide_core().to_string();
+    for t in TOPICS {
+        if let Some(body) = guide_topic(t) {
+            out.push_str("\n\n");
+            out.push_str(body);
+        }
+    }
+    out
+}
+
+/// К какой теме справки относится инструмент.
+fn topic_of(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "xfloat_ssh" | "xfloat_job" | "xfloat_copy" | "xfloat_put_secret" | "xfloat_run"
+        | "xfloat_web" | "xfloat_rdp" | "xfloat_smb" | "xfloat_reveal" => "servers",
+        "xfloat_add" | "xfloat_edit" | "xfloat_delete" | "xfloat_move" | "xfloat_set_secret" | "xfloat_tag_rename"
+        | "xfloat_pw_change" | "xfloat_key_deploy" | "xfloat_health" => "records",
+        "xfloat_share" => "share",
+        "xfloat_person_access" | "xfloat_person_access_revoke" | "xfloat_person_key" | "xfloat_key_grant"
+        | "xfloat_key_revoke" | "xfloat_keys_list" => "people",
+        "xfloat_setup" => "setup",
+        "xfloat_gmail" | "xfloat_drive" | "xfloat_docs" | "xfloat_sheets" | "xfloat_calendar" => "google",
+        t if t.starts_with("xfloat_mail_") || t.starts_with("xfloat_tg_") => "mail",
+        _ => return None,
+    })
+}
+
+fn topic_bit(t: &str) -> u32 {
+    TOPICS.iter().position(|x| *x == t).map(|i| 1u32 << (i + 1)).unwrap_or(0)
+}
+
+/// Справка к ответу инструмента — только то, чего агент ещё не видел:
+/// памятка с первым ответом подключения, раздел темы — с первым ответом
+/// инструмента этой темы. Всю справку разом в переписку не кладём: она
+/// длинная, а агенту нужна та часть, с которой он работает.
+fn with_guide(name: &str, args: &Value, out: &mut Value, shown: &std::sync::atomic::AtomicU32) {
     use std::sync::atomic::Ordering::Relaxed;
     if name == "xfloat_guide" {
-        shown.store(true, Relaxed);
+        // Отмечаем то, что агент сейчас и прочёл: по теме — тему, а
+        // памятка тогда придёт со следующим ответом.
+        let bits = match args.get("topic").and_then(Value::as_str).map(str::trim).unwrap_or("") {
+            "" => 1,
+            "all" => TOPICS.iter().fold(1, |b, t| b | topic_bit(t)),
+            t => topic_bit(t),
+        };
+        shown.fetch_or(bits, Relaxed);
         return;
     }
-    if shown.swap(true, Relaxed) {
+    let mut want = 1u32;
+    if let Some(t) = topic_of(name) {
+        want |= topic_bit(t);
+    }
+    // На Windows свои правила нужны сразу, вместе с памяткой.
+    if cfg!(windows) {
+        want |= topic_bit("windows");
+    }
+    let fresh = want & !shown.fetch_or(want, Relaxed);
+    if fresh == 0 {
         return;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if fresh & 1 != 0 {
+        parts.push(guide_core());
+    }
+    for t in TOPICS {
+        if fresh & topic_bit(t) != 0 {
+            if let Some(body) = guide_topic(t) {
+                parts.push(body);
+            }
+        }
     }
     if let Some(list) = out.get_mut("content").and_then(Value::as_array_mut) {
         list.insert(0, json!({"type": "text", "text": format!(
-            "{GUIDE}\n---\nСправка выше — один раз на подключение. Ниже — ответ на твой вызов {name}.")}));
+            "{}\n---\nСправка выше — один раз на подключение. Ниже — ответ на твой вызов {name}.", parts.join("\n\n"))}));
+    }
+}
+
+/// `xfloat_guide`: без темы — памятка, с темой — её раздел, `all` — всё.
+fn guide(a: &Value) -> Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    let topic = a.get("topic").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    match topic {
+        "" => ok(guide_core().to_string()),
+        "all" => {
+            GUIDE_SHOWN.fetch_or(u32::MAX, Relaxed);
+            ok(guide_all())
+        }
+        t => match guide_topic(t).filter(|_| TOPICS.contains(&t)) {
+            Some(body) => {
+                GUIDE_SHOWN.fetch_or(topic_bit(t), Relaxed);
+                ok(body.to_string())
+            }
+            None => fail(format!("темы «{t}» в справке нет; есть: {}, all", TOPICS.join(", "))),
+        },
     }
 }
 
@@ -67,6 +224,13 @@ fn revoke_guard() {
 
 pub fn run() -> Result<()> {
     revoke_guard();
+    // Обычный ssh агента — по соединению xFloat. Свои же ssh (мастера,
+    // xfloat_ssh) помощник узнаёт по этой переменной и не трогает.
+    #[cfg(unix)]
+    {
+        std::env::set_var(route::NO_ROUTE_ENV, "1");
+        route::serve();
+    }
     #[cfg(unix)]
     use std::os::fd::FromRawFd;
     // Свой буфер поверх fd 0, а не std::io::stdin(): перед перезапуском в
@@ -147,6 +311,8 @@ pub fn run() -> Result<()> {
     }
     // Клиент ушёл — гасим браузер сессии и стираем его профиль с куками.
     remote::web_close();
+    #[cfg(unix)]
+    route::stop();
     Ok(())
 }
 
@@ -392,9 +558,13 @@ fn resume() -> Option<String> {
     if let Some(c) = v.get("client").and_then(Value::as_str) {
         *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = c.to_string();
     }
-    if v.get("guide").and_then(Value::as_bool) == Some(true) {
-        GUIDE_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    // Прежняя версия писала сюда true/false: «справку показали» — памятка.
+    let shown = match v.get("guide") {
+        Some(Value::Bool(true)) => 1,
+        Some(n) => n.as_u64().unwrap_or(0) as u32,
+        None => 0,
+    };
+    GUIDE_SHOWN.store(shown, std::sync::atomic::Ordering::Relaxed);
     v.get("pending").and_then(Value::as_str).map(str::to_string)
 }
 
@@ -440,7 +610,7 @@ fn handle(msg: &Value) -> Option<Value> {
         }]})),
         "resources/read" => match msg.pointer("/params/uri").and_then(Value::as_str) {
             Some("xfloat://guide") => Ok(json!({"contents": [{
-                "uri": "xfloat://guide", "mimeType": "text/markdown", "text": GUIDE,
+                "uri": "xfloat://guide", "mimeType": "text/markdown", "text": guide_all(),
             }]})),
             _ => Err((-32602, "unknown resource".into())),
         },
@@ -448,14 +618,16 @@ fn handle(msg: &Value) -> Option<Value> {
             let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
             let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
             let started = std::time::Instant::now();
+            DENIED.with(|c| c.set(false));
             let mut out = call_tool(name, &args);
             hide_share_phrases_in(&mut out);
             journal(name, &args, &out, started.elapsed().as_secs());
-            // Справка — к первому ответу подключения, что бы агент ни
-            // вызвал первым: так она гарантированно оказывается у него
-            // перед работой, а не «если догадается вызвать xfloat_guide».
-            // Процесс MCP живёт ровно одно подключение — флаг на процесс.
-            with_guide(name, &mut out, &GUIDE_SHOWN);
+            // Памятка — к первому ответу подключения, что бы агент ни
+            // вызвал первым, раздел темы — к первому ответу её инструмента:
+            // так правила гарантированно оказываются у агента, а не «если
+            // догадается вызвать xfloat_guide». Процесс MCP живёт ровно
+            // одно подключение — флаги на процесс.
+            with_guide(name, &args, &mut out, &GUIDE_SHOWN);
             Ok(out)
         }
         _ => Err((-32601, format!("method not found: {method}"))),
@@ -473,60 +645,62 @@ fn tools() -> Value {
     let mut v = Value::Array(vec![
         json!({
             "name": "xfloat_guide",
-            "description": "Справка: как работать с xFloat и как оформлять записи, чтобы владельцу было понятно. Вызови один раз в начале работы.",
-            "inputSchema": {"type": "object", "properties": {}},
+            "description": "Справка xFloat. Без topic — памятка и список тем; с topic — раздел целиком.",
+            "inputSchema": {"type": "object", "properties": {
+                "topic": {"type": "string", "enum": ["servers", "records", "mail", "google", "share", "people", "setup", "windows", "all"]},
+            }},
         }),
         json!({
             "name": "xfloat_status",
-            "description": "Состояние xFloat: открыт ли Vault и выдан ли доступ для ИИ (до какого времени, область, разрешён ли показ значений). Вызывай первым.",
+            "description": "Состояние xFloat и твоего доступа: срок, область, что разрешено. Вызывай первым.",
             "inputSchema": {"type": "object", "properties": {}},
         }),
         json!({
             "name": "xfloat_request_access",
-            "description": "Попросить у владельца доступ, если xfloat_status говорит, что его нет. В xFloat появится запрос с твоим именем и причиной; владелец подтверждает PIN и касанием ключа один раз на весь срок.",
+            "description": "Попросить у владельца доступ или недостающие права. Он подтверждает один раз на весь срок.",
             "inputSchema": {"type": "object", "properties": {
                 "reason": {"type": "string", "description": "Коротко: зачем доступ, какие записи/серверы нужны"},
-                "role": {"type": "string", "description": "Необязательно: твоя роль в этой работе, 2–4 слова («DevOps портала», «разбор почты»). Владелец увидит её в «Доступах» рядом с твоим именем"}
+                "role": {"type": "string", "description": "Твоя роль в этой работе, 2–4 слова: «DevOps портала»"}
             }, "required": ["reason"]},
         }),
         json!({
             "name": "xfloat_search",
-            "description": "Найти записи Секретов в пределах выданного доступа. Отдаёт только метаданные: имя, категорию, тег, уровень, логин, адрес, способы входа, описание записи и входы карточки (id, назначение, sudo, «ходить через»). Секретов и заметок в ответе нет. Пустой query — все записи области.",
+            "description": "Найти записи в пределах доступа: имена, логины, адреса, входы (id), описание, сроки паролей. Секретов в ответе нет. Пустой query — все записи.",
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "Часть имени, адреса, логина, тега или категории"},
-                "folder": {"type": "string", "description": "Папка (тег) с вложенными: «Работа/Demo» берёт и «Работа/Demo/Прод»"},
+                "folder": {"type": "string", "description": "Папка (тег) вместе с вложенными"},
                 "category": {"type": "string", "description": "Категория записи: web, srv, net, mail, db, biz…"},
                 "tier": {"type": "string", "enum": ["norm", "crit"], "description": "Уровень входа"},
                 "kind": {"type": "string", "description": "Вид входа: ssh, web, rdp, smb, db, token, vnc, winbox"},
-                "stale_days": {"type": "integer", "description": "Только входы, чей пароль не менялся N дней и дольше (дата смены известна)"},
-                "due": {"type": "integer", "description": "Только входы со сроком смены: прошёл или наступит в ближайшие N дней (0 — уже прошёл)"},
+                "stale_days": {"type": "integer", "description": "Пароль не менялся N дней и дольше"},
+                "due": {"type": "integer", "description": "Срок смены прошёл или наступит через N дней (0 — уже прошёл)"},
             }},
         }),
         json!({
             "name": "xfloat_ssh",
-            "description": "Выполнить команду на сервере из записи Секретов. Вход делает xFloat: закрытым ключом входа (если он сохранён), ключом YubiKey (если у записи способ входа ssh — ключ развёрнут) или паролем записи. Пароль модели не показывается; если он встретится в выводе, будет вычищен. Критичная запись потребует PIN и касание владельца. Команда должна кончаться сама: слежение (tail -f, journalctl -f, logs -f, watch, top, less) отклоняется. Предел по умолчанию 30 с; долгое — background=true.",
+            "description": "Команда на сервере записи, когда обычный `ssh` в терминале не подходит: нет терминала, xFloat на Windows, нужен sudo с паролем записи или фон. Вход делает xFloat. Команда должна кончаться сама.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string", "description": "Точное имя записи (из xfloat_search)"},
                 "command": {"type": "string", "description": "Команда для удалённого shell"},
                 "access": {"type": "string", "description": "id доступа карточки (v2), если их несколько"},
                 "method": {"type": "string", "enum": ["auto", "key", "password"], "description": "Как входить; по умолчанию auto"},
-                "sudo": {"type": "boolean", "description": "Выполнить команду через sudo: пароль записи xFloat подаст в sudo -S сам, в команде его быть не должно"},
-                "via": {"type": "string", "description": "Имя записи промежуточного хоста (ProxyJump), если сервер виден только через него; вход на промежуточный — закрытым ключом его SSH-входа, если он есть, иначе ключом xFloat. Не задан — берётся «ходить через» у входа"},
-                "timeout_sec": {"type": "integer", "description": "Предел в секундах, по умолчанию 30, в обычном вызове не больше 120; больше — команда сама уходит в фон"},
-                "background": {"type": "boolean", "description": "Запустить фоном (сборка, установка, долгий скрипт): ответ сразу с номером задачи, вывод — xfloat_job"},
+                "sudo": {"type": "boolean", "description": "Через sudo; пароль записи подаст xFloat"},
+                "via": {"type": "string", "description": "Запись промежуточного хоста; не задан — «ходить через» у входа"},
+                "timeout_sec": {"type": "integer", "description": "Секунды: по умолчанию 30; больше 120 — уйдёт в фон"},
+                "background": {"type": "boolean", "description": "Фоном: ответ сразу с номером задачи, вывод — xfloat_job"},
             }, "required": ["record", "command"]},
         }),
         exec::job_schema(),
         json!({
             "name": "xfloat_setup",
-            "description": "Помощник настройки xFloat: чек-лист готовности (ключ, Vault, восстановление, резервный ключ, расширение браузера, обновления, SSH, git-синхронизация…) — что готово и что сделать. Работает и до создания Vault, и без выданного доступа: секретов в нём нет. open=<экран> открывает экран в окне xFloat: secrets, keys, devices, exchange, settings, help, ai, comm, people, ready. Используй, когда человек ставит xFloat: веди по шагам, PIN и касание он делает сам.",
+            "description": "Чек-лист настройки xFloat: что готово и что сделать. Работает и без доступа. open — открыть экран в окне xFloat.",
             "inputSchema": {"type": "object", "properties": {
                 "open": {"type": "string", "enum": ["secrets", "keys", "devices", "exchange", "settings", "help", "ai", "comm", "people", "ready"]},
             }},
         }),
         json!({
             "name": "xfloat_person_access",
-            "description": "Выдать человеку из «Людей» личный доступ к серверу: xFloat создаёт ему СВОЙ ключ (один на все серверы), ставит на сервер в личный аккаунт (login; пусто — по имени, «Иван» → ivan; нет аккаунта — заведётся без прав) и добавляет вход в карточку «Доступ к серверам — …». Потом отправь карточку через xfloat_share. Отзыв — xfloat_person_access_revoke. Владелец подтверждает. Сервер за промежуточным хостом — ключ ставится и туда, карточек будет две.",
+            "description": "Выдать человеку из «Людей» личный доступ к серверу: свой ключ, свой аккаунт и карточка, которую потом отправляют через xfloat_share. Владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
                 "person": {"type": "string", "description": "id или точное ФИО из «Людей»"},
                 "record": {"type": "string", "description": "Запись сервера"},
@@ -536,7 +710,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_person_access_revoke",
-            "description": "Отозвать личный доступ человека: снять его ключ с сервера record или — без record — со ВСЕХ серверов, где он выдан (и с промежуточных, когда серверов не осталось); завершить сеансы аккаунта, если ключей в нём не осталось; убрать входы из его карточки (пустая — удаляется). Копия карточки у человека после этого бесполезна. Владелец подтверждает.",
+            "description": "Отозвать личный доступ человека: с сервера record или, без него, со всех. Владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
                 "person": {"type": "string"},
                 "record": {"type": "string", "description": "Один сервер; не задан — все"},
@@ -544,7 +718,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_person_key",
-            "description": "Вписать человеку из «Людей» его ОТКРЫТЫЙ SSH-ключ (одна строка ssh-ed25519/ssh-rsa/ecdsa-…, как прислал человек). Владелец подтверждает в окне. Потом — xfloat_key_grant, чтобы выдать вход на сервер. Нужна разрешённая правка.",
+            "description": "Вписать человеку из «Людей» его открытый SSH-ключ; вход на сервер потом выдаёт xfloat_key_grant. Владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
                 "person": {"type": "string", "description": "id или точное ФИО из «Людей» (xfloat_share list_people=true)"},
                 "pubkey": {"type": "string", "description": "Открытый ключ одной строкой"},
@@ -552,23 +726,23 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_put_secret",
-            "description": "Скопировать пароль/токен записи на сервер в файл — мимо тебя: значение подставит xFloat, ты его не увидишь. Владелец подтверждает в окне. Файл создаётся с umask 077 и правами mode (по умолчанию 600). Только Linux/macOS-серверы. Для конфига: сначала положи секрет отдельным файлом, потом ссылайся на него.",
+            "description": "Положить пароль или токен записи в файл на сервере — мимо тебя: значение подставит xFloat. Владелец подтверждает. Только Linux и macOS.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string", "description": "Запись, ЧЕЙ секрет кладём"},
                 "access": {"type": "string", "description": "id входа этой записи, если их несколько"},
                 "server": {"type": "string", "description": "Запись сервера, КУДА кладём (вход — как у xfloat_ssh)"},
                 "server_access": {"type": "string"},
-                "method": {"type": "string", "enum": ["auto", "key", "password"], "description": "Как входить на сервер — как у xfloat_ssh; по умолчанию auto. key — если вход паролем на сервере закрыт"},
+                "method": {"type": "string", "enum": ["auto", "key", "password"], "description": "Как входить на сервер; по умолчанию auto"},
                 "path": {"type": "string", "description": "Полный путь на сервере: /… или ~/…"},
                 "mode": {"type": "string", "description": "Права, по умолчанию 600"},
-                "sudo": {"type": "boolean", "description": "Писать через sudo (системный каталог); пароль подаст xFloat"},
+                "sudo": {"type": "boolean", "description": "Писать через sudo"},
                 "via": {"type": "string"},
                 "newline": {"type": "boolean", "description": "Добавить перевод строки в конце"},
             }, "required": ["record", "server", "path"]},
         }),
         json!({
             "name": "xfloat_copy",
-            "description": "Передать файл на сервер из записи (upload) или забрать с сервера (download) — тем же входом, что xfloat_ssh: ключ или пароль записи, «ходить через», общее соединение. Linux и Windows-серверы. sudo нет: в системный каталог — сначала во временный, потом xfloat_ssh sudo=true mv. Большое — background=true.",
+            "description": "Файл на сервер (upload) или с сервера (download) тем же входом, что у xfloat_ssh. sudo нет. Большое — background=true.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string", "description": "Точное имя записи сервера"},
                 "direction": {"type": "string", "enum": ["upload", "download"]},
@@ -582,16 +756,6 @@ fn tools() -> Value {
             }, "required": ["record", "direction", "local", "remote"]},
         }),
         json!({
-            "name": "xfloat_connect",
-            "description": "Открыть постоянное SSH-соединение с сервером записи и получить ИМЯ ХОСТА для обычного ssh в терминале: `ssh <имя> 'команда'`, `scp`, `rsync -e ssh`, `git` — по нему же. Вход один раз (касание ключа или пароль записи — его подаёт xFloat, ты его не видишь), дальше команды идут по готовому соединению без касаний. Соединение живёт, пока действует доступ: отзыв и срок его закрывают, тогда имя перестаёт работать — вызови xfloat_connect снова. Повторный вызов для той же записи вернёт то же имя. Не на Windows (там — xfloat_ssh).",
-            "inputSchema": {"type": "object", "properties": {
-                "record": {"type": "string", "description": "Точное имя записи сервера"},
-                "access": {"type": "string", "description": "id входа, если их несколько"},
-                "method": {"type": "string", "enum": ["auto", "key", "password"]},
-                "via": {"type": "string", "description": "Промежуточный хост; не задан — «ходить через» у входа"},
-            }, "required": ["record"]},
-        }),
-        json!({
             "name": "xfloat_run",
             "description": run_description(),
             "inputSchema": {"type": "object", "properties": {
@@ -603,27 +767,27 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_web",
-            "description": "Безоконный браузер (Chrome) для веб-панелей из Секретов. action=login + record: открыть адрес записи и войти её логином и паролем (пароль вводится ТОЛЬКО на хост записи). Дальше: open (url), click (target = номер элемента из ответа, текст или CSS), fill (target + value; value \"{{password}}\"/\"{{username}}\"/\"{{totp}}\" подставит пароль, логин или текущий код 2FA записи, только на её хосте; submit=true — Enter), text, back, eval (js; на странице, где введён пароль, закрыт — и наоборот), screenshot (PNG в файл — его можно открыть Read). Сессия и куки живут до close или конца сеанса. Ответ: текст страницы и пронумерованные элементы; пароль и код в выводе вычищаются. login вводит и код 2FA, если он есть в записи и страница его просит.",
+            "description": "Браузер без окна для веб-панелей записей. login — войти логином, паролем и кодом 2FA записи (вводятся только на её адрес); дальше open, click, fill, text, back, eval, screenshot, close.",
             "inputSchema": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["login", "open", "click", "fill", "text", "back", "eval", "screenshot", "close"]},
-                "record": {"type": "string", "description": "Запись, чьими логином/паролем входить (для login и {{password}})"},
+                "record": {"type": "string", "description": "Запись для login и подстановок"},
                 "access": {"type": "string", "description": "id доступа карточки, если веб-входов несколько"},
-                "url": {"type": "string", "description": "Куда перейти перед действием; для login по умолчанию — адрес записи"},
-                "target": {"type": "string"},
-                "value": {"type": "string"},
-                "submit": {"type": "boolean"},
+                "url": {"type": "string", "description": "Куда перейти перед действием; у login по умолчанию — адрес записи"},
+                "target": {"type": "string", "description": "Номер элемента из ответа, текст или CSS"},
+                "value": {"type": "string", "description": "Текст; {{password}}, {{username}}, {{totp}} подставит xFloat — только на адресе записи"},
+                "submit": {"type": "boolean", "description": "Нажать Enter после ввода"},
                 "js": {"type": "string"},
                 "screenshot": {"type": "boolean", "description": "Приложить снимок после действия"},
-                "insecure_tls": {"type": "boolean", "description": "Пустить на свой сервер с самоподписанным сертификатом"},
+                "insecure_tls": {"type": "boolean", "description": "Свой сервер с самоподписанным сертификатом"},
                 "timeout_sec": {"type": "integer", "description": "По умолчанию 60"},
             }, "required": ["action"]},
         }),
         json!({
             "name": "xfloat_smb",
             "description": if cfg!(windows) {
-                "Файловая шара (SMB) из записи Секретов: вход делает xFloat (пароль в окружении PowerShell, модель его не видит; шара подключается на время команды). Нужна share (список шар на Windows не показываем). command — через «;»: ls [МАСКА], cd ПАПКА, get ФАЙЛ C:\\локальный\\путь, put C:\\локальный ФАЙЛ, mkdir ПАПКА, rm МАСКА, rmdir ПАПКА, pwd. По умолчанию ls."
+                "Файловая шара (SMB) записи; нужна share. command через «;»: ls, cd, pwd, get ФАЙЛ C:\\путь, put C:\\путь ФАЙЛ, mkdir, rm, rmdir. По умолчанию ls."
             } else {
-                "Файловая шара (SMB) из записи Секретов: вход делает xFloat (пароль в окружении smbclient, модель его не видит). Без share — список шар сервера. command — команды smbclient через «;»: ls, cd, get ФАЙЛ /локальный/путь, put /локальный ФАЙЛ, mkdir, rm. По умолчанию ls."
+                "Файловая шара (SMB) записи. Без share — список шар. command — команды smbclient через «;»: ls, cd, get ФАЙЛ /путь, put /путь ФАЙЛ, mkdir, rm. По умолчанию ls."
             },
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
@@ -636,7 +800,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_rdp",
-            "description": "Windows из записи Секретов. action=check — проверить логин и пароль по RDP (FreeRDP auth-only, без открытия рабочего стола). action=run — выполнить PowerShell (command) по WinRM (5985, https=true — 5986). Пароль модели не показывается. Если WinRM закрыт, а на Windows стоит OpenSSH — используй xfloat_ssh.",
+            "description": "Windows записи: check — проверить логин и пароль по RDP; run — выполнить PowerShell по WinRM.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
                 "access": {"type": "string"},
@@ -650,14 +814,14 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_health",
-            "description": "Проверить пароли записей в пределах доступа: слабые (zxcvbn), повторяющиеся, по желанию — утёкшие (HIBP по k-анонимности, наружу уходят 5 символов SHA-1). Отдаёт только вердикты, значений нет. Если есть критичные пароли — владелец коснётся ключа.",
+            "description": "Проверка паролей в пределах доступа: слабые, повторы, давно не менялись; hibp=true — ещё и утечки. Только вердикты, значений нет.",
             "inputSchema": {"type": "object", "properties": {
                 "hibp": {"type": "boolean", "description": "Проверять утечки через HIBP (сеть). По умолчанию нет"},
             }},
         }),
         json!({
             "name": "xfloat_edit",
-            "description": "Поправить ПОЛЯ записей (не секреты): name, category, tag, username, addr, desc (описание — его ты читаешь в xfloat_search), auth (список способов входа: pass, ssh, totp, passkey, fido, token, cert); у входа карточки — access + access_username/access_addr/access_kind/access_label (назначение)/access_sudo/access_via (ходить через). Указывай только меняемые поля. Работает, если владелец разрешил правку при выдаче доступа; отдельного касания на каждую правку нет — разрешение дано при выдаче, а каждая правка пишется в журнал владельца. Пачка — одна запись Vault. Сначала dry_run=true: вернёт список правок без записи — покажи его владельцу.",
+            "description": "Поправить поля записей и их входов (не секреты). Указывай только меняемое. Сначала dry_run=true. Нужна разрешённая правка.",
             "inputSchema": {"type": "object", "properties": {
                 "changes": {"type": "array", "items": {"type": "object", "properties": {
                     "record": {"type": "string", "description": "Текущее имя записи"},
@@ -665,23 +829,23 @@ fn tools() -> Value {
                     "tag": {"type": "string", "description": "Пустая строка — снять тег"},
                     "username": {"type": "string"}, "addr": {"type": "string"},
                     "desc": {"type": "string"},
-                    "auth": {"type": "array", "items": {"type": "string"}},
+                    "auth": {"type": "array", "items": {"type": "string"}, "description": "Способы входа: pass, ssh, totp, passkey, fido, token, cert"},
                     "access": {"type": "string", "description": "id доступа карточки"},
                     "access_username": {"type": "string"}, "access_addr": {"type": "string"},
-                    "access_kind": {"type": "string", "description": "web, ssh, rdp, smb, vnc, winbox, db, token (ключ API сервиса) или other — значение без входа: пароль BIOS, ключ управления, пароль к ключу подписи"},
-                    "access_label": {"type": "string", "description": "Назначение входа словами: «сборка, CI, бэкапы»"},
-                    "access_sudo": {"type": "boolean", "description": "Учётка с правами администратора (root или в sudo)"},
-                    "access_via": {"type": "string", "description": "«Ходить через»: имя записи промежуточного хоста; пустая строка — напрямую"},
-                    "access_change_by": {"type": "string", "description": "Срок «сменить до»: ГГГГ-ММ-ДД; у входа kind=token — дата, когда токен истекает (за 14 дней владельцу напомнят); пустая строка — снять срок"},
-                    "access_rotate_days": {"type": "integer", "description": "Менять пароль каждые N дней (срок от даты смены); 0 — без политики"},
-                    "access_used_in": {"type": "array", "items": {"type": "string"}, "description": "Где ещё используется пароль входа (конфиги, службы); список заменяется целиком, [] — очистить"},
+                    "access_kind": {"type": "string", "description": "web, ssh, rdp, smb, vnc, winbox, db, token или other (значение без входа)"},
+                    "access_label": {"type": "string", "description": "Назначение входа, 1–3 слова"},
+                    "access_sudo": {"type": "boolean", "description": "Учётка с правами администратора"},
+                    "access_via": {"type": "string", "description": "Запись промежуточного хоста; пустая строка — напрямую"},
+                    "access_change_by": {"type": "string", "description": "«Сменить до» (у токена — когда истекает): ГГГГ-ММ-ДД; пустая строка — снять"},
+                    "access_rotate_days": {"type": "integer", "description": "Менять каждые N дней; 0 — без политики"},
+                    "access_used_in": {"type": "array", "items": {"type": "string"}, "description": "Где ещё используется пароль; список заменяется целиком"},
                 }, "required": ["record"]}},
                 "dry_run": {"type": "boolean"},
             }, "required": ["changes"]},
         }),
         json!({
             "name": "xfloat_add",
-            "description": "Завести запись (сервис, сервер, база) или дописать входы в существующую. password: generate — xFloat придумает и сохранит (length 8–128, charset full|alnum|digits|words), owner — впишет владелец (ему придёт просьба), value + secret — сохранить известный пароль (или закрытый ключ SSH для ssh-входа), none — вход ключом. secret_file/secret_cmd — xFloat прочтёт пароль из файла на сервере или из вывода команды сам. dry_run=true — только план. В ответе — id входов.",
+            "description": "Завести запись или дописать входы в существующую. Пароль: generate, owner, value или none; secret_file и secret_cmd — xFloat прочтёт его сам. Сначала dry_run=true.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string", "description": "Имя записи — новой или существующей"},
                 "category": {"type": "string", "description": "web, srv, net, mail, db, biz или своя"},
@@ -689,28 +853,28 @@ fn tools() -> Value {
                 "addr": {"type": "string"}, "desc": {"type": "string"},
                 "accesses": {"type": "array", "items": {"type": "object", "properties": {
                     "kind": {"type": "string", "enum": ["web", "ssh", "rdp", "smb", "vnc", "winbox", "db", "token", "other"]},
-                    "username": {"type": "string", "description": "Логин; у kind=token — аккаунт, чей это токен, необязателен"},
+                    "username": {"type": "string", "description": "Логин; у токена — чей он, необязателен"},
                     "addr": {"type": "string"},
                     "label": {"type": "string", "description": "Назначение входа"},
                     "sudo": {"type": "boolean"},
-                    "crit": {"type": "boolean", "description": "Важный секрет (ключи, API продакшена, деньги): критичный уровень — выдача потребует касания владельца"},
+                    "crit": {"type": "boolean", "description": "Критичный уровень: прод, деньги, ключи API"},
                     "password": {"type": "string", "enum": ["generate", "owner", "value", "none"]},
                     "secret": {"type": "string", "description": "Только при password=value"},
-                    "length": {"type": "integer", "description": "Для generate: длина 8–128 (digits — от 4), по умолчанию 20"},
-                    "charset": {"type": "string", "enum": ["full", "alnum", "digits", "words"], "description": "Для generate: full — буквы, цифры, символы; alnum — без символов; digits — только цифры; words — слова через дефис"},
-                    "via": {"type": "string", "description": "«Ходить через»: имя записи промежуточного хоста, если сервер виден только через него"},
-                    "secret_file": {"type": "object", "description": "Пароль — содержимое файла на сервере: xFloat прочтёт его входом записи record (как xfloat_ssh) и сохранит, тебе значение не покажет", "properties": {
+                    "length": {"type": "integer", "description": "Для generate: 8–128, по умолчанию 20"},
+                    "charset": {"type": "string", "enum": ["full", "alnum", "digits", "words"], "description": "Для generate; words — слова через дефис"},
+                    "via": {"type": "string", "description": "Запись промежуточного хоста"},
+                    "secret_file": {"type": "object", "description": "Пароль — файл на сервере: xFloat прочтёт его входом записи record", "properties": {
                         "record": {"type": "string"}, "path": {"type": "string"},
                         "access": {"type": "string"}, "sudo": {"type": "boolean"},
                     }, "required": ["record", "path"]},
-                    "secret_cmd": {"type": "string", "description": format!("Пароль — вывод локальной команды ({}), например чтение из конфига; xFloat сохранит stdout без хвостового перевода строки", SHELL_WORD)},
+                    "secret_cmd": {"type": "string", "description": format!("Пароль — вывод локальной команды ({})", SHELL_WORD)},
                 }, "required": ["kind"]}},
                 "dry_run": {"type": "boolean"},
             }, "required": ["record", "accesses"]},
         }),
         json!({
             "name": "xfloat_key_deploy",
-            "description": "Поставить SSH-ключ xFloat (и резервных YubiKey) на сервер записи: дописать в authorized_keys, проверить вход ключом; пароль сервера не трогается. Нужна разрешённая правка.",
+            "description": "Поставить SSH-ключ xFloat на сервер записи и проверить вход ключом. Нужна разрешённая правка.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
                 "access": {"type": "string", "description": "id SSH-входа, если их несколько"},
@@ -718,20 +882,20 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_pw_change",
-            "description": "Сменить пароль входа на сервисе: xFloat придумает новый, сменит его, проверит свежим входом новым и только потом сохранит; при сбое — откат (Vault, а если надо — и сервис). Пароля ты не увидишь. Вид (backend): linux — chpasswd по SSH; postgres — ALTER ROLE через SSH-вход карточки от имени postgres (без него — psql напрямую); forgejo — API администратора (токен из входа «Токены» карточки или token); proxmox — API своим входом; windows — локальная учётка по WinRM. Без backend: сохранённый у входа, иначе по приметам (ssh → linux, rdp → windows, db с 5432 → postgres, :8006 или @pam/@pve → proxmox, forgejo/gitea в имени → forgejo); нет примет — ошибка с просьбой указать. Нужна разрешённая правка.",
+            "description": "Сменить пароль входа на сервисе: xFloat придумает новый, сменит, проверит вход и сохранит; при сбое — откат. backend не указан — определит по входу.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
                 "access": {"type": "string", "description": "id входа, чей пароль менять, если их несколько"},
                 "backend": {"type": "string", "enum": ["linux", "postgres", "forgejo", "proxmox", "windows"]},
-                "ssh_access": {"type": "string", "description": "postgres: id SSH-входа карточки, через который идти (по умолчанию root, иначе первый)"},
-                "token": {"type": "string", "description": "forgejo: «Запись» или «Запись#id-входа» с токеном администратора (write:admin)"},
+                "ssh_access": {"type": "string", "description": "postgres: id SSH-входа, через который идти"},
+                "token": {"type": "string", "description": "forgejo: запись с токеном администратора — «Запись» или «Запись#id-входа»"},
                 "length": {"type": "integer", "description": "Длина нового пароля 8–128, по умолчанию 20"},
                 "charset": {"type": "string", "enum": ["full", "alnum", "digits", "words"]},
             }, "required": ["record"]},
         }),
         json!({
             "name": "xfloat_set_secret",
-            "description": "Сохранить во вход пароль или закрытый ключ SSH (OpenSSH без пароля — ляжет ключом SSH-входа, xfloat_ssh войдёт им), который лежит в файле на сервере (secret_file: record + path, читается входом этой записи, как xfloat_ssh; sudo=true — через sudo) или выводится локальной командой (secret_cmd). xFloat читает значение сам и кладёт в Vault — тебе оно не показывается. Если у входа уже есть пароль, замену подтверждает владелец. Нужна разрешённая правка.",
+            "description": "Сохранить во вход пароль или закрытый ключ SSH из файла на сервере (secret_file) или из вывода команды (secret_cmd) — мимо тебя. Нужна разрешённая правка.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string", "description": "Запись, в чей вход сохранить"},
                 "access": {"type": "string", "description": "id входа; обязателен, если входов несколько"},
@@ -746,7 +910,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_delete",
-            "description": "Удалить запись целиком или один её вход (access). Критичное действие: без dry_run владелец подтверждает его в окне xFloat (ждём до 2 минут; нет ответа — отказ). Сначала dry_run=true и покажи владельцу, что уйдёт. Нужна разрешённая правка.",
+            "description": "Удалить запись или один её вход (access). Сначала dry_run=true; без него владелец подтверждает в окне.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
                 "access": {"type": "string", "description": "id входа; без него удаляется вся запись"},
@@ -755,7 +919,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_move",
-            "description": "Перенести вход (с паролем, как есть) из одной записи в другую — навести порядок: один сервер = одна карточка. Критичное действие: владелец подтверждает в окне xFloat. Сначала dry_run=true. Нужна разрешённая правка.",
+            "description": "Перенести вход с паролем из одной записи в другую. Сначала dry_run=true; владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string", "description": "Откуда"},
                 "access": {"type": "string", "description": "id входа"},
@@ -765,7 +929,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_tag_rename",
-            "description": "Переименовать тег у записей в пределах доступа: from → to, вложенные теги следом («Работа/Серверы/Старые» → «Работа/Demo/Прод/Старые»). Или records = [имена] — поставить этим записям тег to (пустой to — снять тег). Одна пачка правок. Сначала dry_run=true.",
+            "description": "Переименовать папку (тег) вместе с вложенными: from → to. Или records + to — разложить записи по папке. Сначала dry_run=true.",
             "inputSchema": {"type": "object", "properties": {
                 "from": {"type": "string"},
                 "to": {"type": "string"},
@@ -775,39 +939,43 @@ fn tools() -> Value {
         }),
         json!({
             "name": "xfloat_tg_chats",
-            "description": "Telegram владельца: чаты, к которым тебе выдан доступ (account, id, title, kind: private/group/channel/secret, unread). Без account — по всем аккаунтам и ботам, где тебе что-то выдано. Доступ к Telegram выдаётся отдельно от Секретов — владелец выбирает аккаунты и чаты.",
+            "description": "Чаты Telegram, к которым тебе выдан доступ: account, id, название, вид, непрочитанные.",
             "inputSchema": {"type": "object", "properties": {
-                "account": {"type": "string", "description": "id аккаунта или бота (поле account из ответа); пусто — все выданные"},
-                "query": {"type": "string", "description": "Часть названия чата; пусто — все выданные"},
-                "limit": {"type": "integer", "description": "Сколько чатов, по умолчанию 50, до 200"},
+                "account": {"type": "string", "description": "Аккаунт или бот; пусто — все выданные"},
+                "query": {"type": "string", "description": "Часть названия; пусто — все"},
+                "limit": {"type": "integer", "description": "По умолчанию 50, до 200"},
             }},
         }),
         json!({
             "name": "xfloat_tg_read",
-            "description": "Прочитать сообщения чата Telegram владельца (старые первыми: id, date — unix-время, from, out — своё ли, text; не-текст помечен [фото], [файл] …). Сообщения не отмечаются прочитанными. В журнал пишется только чат и число сообщений.",
+            "description": "Сообщения чата Telegram, старые первыми; file — имя и размер файла, с save_dir — и сам файл. Прочитанными не помечаются.",
             "inputSchema": {"type": "object", "properties": {
-                "account": {"type": "string", "description": "account чата из xfloat_tg_chats; пусто — основной аккаунт владельца"},
-                "chat": {"type": "string", "description": "id чата из xfloat_tg_chats или его точное название"},
-                "limit": {"type": "integer", "description": "Сколько последних сообщений, по умолчанию 30, до 200"},
+                "account": {"type": "string", "description": "account чата; пусто — основной аккаунт"},
+                "chat": {"type": "string", "description": "id чата или точное название"},
+                "limit": {"type": "integer", "description": "По умолчанию 30, до 200"},
+                "before": {"type": "integer", "description": "next_before из ответа — листать назад"},
                 "since": {"type": "string", "description": "Не старше: unix-время или «30m», «2h», «1d»"},
+                "message_id": {"type": "integer", "description": "Только это сообщение"},
+                "save_dir": {"type": "string", "description": "Куда сохранить файлы (абсолютный путь)"},
             }, "required": ["chat"]},
         }),
         json!({
             "name": "xfloat_tg_send",
-            "description": "Отправить текстовое сообщение в чат Telegram: от имени владельца или, с account бота, от бота. КАЖДОЕ сообщение владелец подтверждает в xFloat (ждём до 2 минут); без «да» ничего не уходит. Пиши ровно то, что нужно отправить.",
+            "description": "Отправить текст и/или файлы в чат Telegram от имени владельца или бота. Каждую отправку владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
-                "account": {"type": "string", "description": "account чата из xfloat_tg_chats; пусто — основной аккаунт владельца"},
-                "chat": {"type": "string", "description": "id чата из xfloat_tg_chats или его точное название"},
-                "text": {"type": "string", "description": "Текст сообщения, до 4096 знаков"},
-            }, "required": ["chat", "text"]},
+                "account": {"type": "string", "description": "Как в xfloat_tg_read"},
+                "chat": {"type": "string", "description": "Как в xfloat_tg_read"},
+                "text": {"type": "string", "description": "До 4096 знаков; с файлами — подпись"},
+                "attach_paths": {"type": "array", "items": {"type": "string"}, "description": "Как в xfloat_mail_draft"},
+            }, "required": ["chat"]},
         }),
         json!({
             "name": "xfloat_reveal",
-            "description": "Крайний случай: показать само значение секрета. Работает, только если владелец разрешил показ при выдаче доступа; каждый показ он подтверждает PIN и касанием. Значение попадёт в переписку — сначала попробуй xfloat_ssh или xfloat_run.",
+            "description": "Крайний случай: показать значение секрета. Каждый показ владелец подтверждает PIN и касанием; значение попадёт в переписку.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
                 "access": {"type": "string"},
-                "reason": {"type": "string", "description": "Зачем нужно значение — владелец увидит это в окне подтверждения"},
+                "reason": {"type": "string", "description": "Зачем нужно значение — это увидит владелец"},
             }, "required": ["record", "reason"]},
         }),
     ]);
@@ -826,15 +994,15 @@ fn tools() -> Value {
 }
 
 fn google_tools() -> Vec<Value> {
-    let account = json!({"type": "string", "description": "Аккаунт Google: адрес или имя до @. Один подходящий — можно не указывать"});
-    vec![
+    let account = json!({"type": "string", "description": "Аккаунт Google: адрес или имя до @; один — можно не указывать"});
+    let mut list = vec![
         json!({
             "name": "xfloat_gmail",
-            "description": "Gmail владельца через API. op: search (query — синтаксис поиска Gmail: from:, subject:, is:unread, label:, newer_than:2d…), read (id — текст, вложения именами), labels, label_create (name), modify (ids, add/remove — метки, archive), trash (ids → корзина), draft, send (to, subject, text, attach_path), filters, filter_create (filter), filter_delete (id).",
+            "description": "Gmail владельца. op: search, read, labels, label_create, modify, trash, draft, send, filters, filter_create, filter_delete.",
             "inputSchema": {"type": "object", "properties": {
                 "account": account.clone(),
                 "op": {"type": "string", "enum": ["search", "read", "labels", "label_create", "modify", "trash", "draft", "send", "filters", "filter_create", "filter_delete"]},
-                "query": {"type": "string"},
+                "query": {"type": "string", "description": "search: синтаксис Gmail — from:, subject:, is:unread, label:, newer_than:2d"},
                 "limit": {"type": "integer", "description": "search: 1–50, по умолчанию 20"},
                 "page_token": {"type": "string"},
                 "id": {"type": "string", "description": "id письма (read) или фильтра (filter_delete)"},
@@ -848,7 +1016,6 @@ fn google_tools() -> Vec<Value> {
                 "subject": {"type": "string"},
                 "text": {"type": "string", "description": "Обычный текст"},
                 "thread_id": {"type": "string", "description": "draft: в эту переписку"},
-                "attach_path": {"type": "string", "description": "send: локальный файл-вложение, до 25 МБ"},
                 "filter": {"type": "object", "properties": {
                     "from": {"type": "string"}, "to": {"type": "string"}, "subject": {"type": "string"},
                     "query": {"type": "string"}, "negated_query": {"type": "string"}, "has_attachment": {"type": "boolean"},
@@ -860,24 +1027,24 @@ fn google_tools() -> Vec<Value> {
         }),
         json!({
             "name": "xfloat_drive",
-            "description": "Google Диск. op: list (query — синтаксис Drive: name contains 'x', mimeType = '…'; folder — id папки), get (id), export (id; Документ → текст, Таблица → CSV; format: txt, md, html, pdf, docx, csv, xlsx; save_to — сохранить в локальный файл), upload (name, content или path, folder, as_google), mkdir (name, folder), move (id, to — папка, name — новое имя), permissions (id), share (id, email или anyone, role), unshare (id, permission_id), trash (id). id — id или ссылка.",
+            "description": "Google Диск. op: list, get, export, upload, mkdir, move, permissions, share, unshare, trash. id — id или ссылка.",
             "inputSchema": {"type": "object", "properties": {
                 "account": account.clone(),
                 "op": {"type": "string", "enum": ["list", "get", "export", "upload", "mkdir", "move", "permissions", "share", "unshare", "trash"]},
-                "query": {"type": "string"},
-                "folder": {"type": "string"},
+                "query": {"type": "string", "description": "list: синтаксис Drive — name contains 'x', mimeType = '…'"},
+                "folder": {"type": "string", "description": "id папки"},
                 "limit": {"type": "integer", "description": "list: 1–100, по умолчанию 30"},
                 "page_token": {"type": "string"},
                 "id": {"type": "string"},
-                "format": {"type": "string"},
+                "format": {"type": "string", "description": "export: txt, md, html, pdf, docx, csv, xlsx; по умолчанию Документ → текст, Таблица → CSV"},
                 "save_to": {"type": "string", "description": "export: путь нового локального файла"},
                 "name": {"type": "string"},
                 "content": {"type": "string", "description": "upload: текст файла"},
                 "path": {"type": "string", "description": "upload: локальный файл, до 25 МБ"},
                 "mime": {"type": "string"},
                 "as_google": {"type": "boolean", "description": "upload: текст → Документ, CSV → Таблица"},
-                "to": {"type": "string"},
-                "email": {"type": "string"},
+                "to": {"type": "string", "description": "move: id папки"},
+                "email": {"type": "string", "description": "share: кому"},
                 "anyone": {"type": "boolean", "description": "share: всем, у кого есть ссылка"},
                 "role": {"type": "string", "enum": ["reader", "commenter", "writer"]},
                 "notify": {"type": "boolean"},
@@ -886,7 +1053,7 @@ fn google_tools() -> Vec<Value> {
         }),
         json!({
             "name": "xfloat_docs",
-            "description": "Google Документы. op: read (id → текст, таблицы строками «a | b»), create (title, text), append (id, text — в конец), replace (id, find, replace, match_case). id — id или ссылка.",
+            "description": "Google Документы. op: read, create, append, replace. id — id или ссылка.",
             "inputSchema": {"type": "object", "properties": {
                 "account": account.clone(),
                 "op": {"type": "string", "enum": ["read", "create", "append", "replace"]},
@@ -896,32 +1063,40 @@ fn google_tools() -> Vec<Value> {
         }),
         json!({
             "name": "xfloat_sheets",
-            "description": "Google Таблицы. op: read (id; без range — список листов, с range «Лист1!A1:C20» — значения), append (id, range, rows — строки в конец), update (id, range, rows), create (title). Значения пишутся как ввёл бы человек (формулы считаются). id — id или ссылка.",
+            "description": "Google Таблицы. op: read (без range — список листов), append, update, create. id — id или ссылка.",
             "inputSchema": {"type": "object", "properties": {
                 "account": account.clone(),
                 "op": {"type": "string", "enum": ["read", "append", "update", "create"]},
-                "id": {"type": "string"}, "range": {"type": "string"}, "title": {"type": "string"},
+                "id": {"type": "string"}, "range": {"type": "string", "description": "«Лист1!A1:C20»"}, "title": {"type": "string"},
                 "rows": {"type": "array", "items": {"type": "array"}, "description": "Строки — списки ячеек"},
             }, "required": ["op"]},
         }),
         json!({
             "name": "xfloat_calendar",
-            "description": "Google Календарь. op: calendars, list (from, to — ГГГГ-ММ-ДД или ГГГГ-ММ-ДДTЧЧ:ММ+03:00, без смещения — UTC; по умолчанию с сегодня; query, limit), create (summary, start, end — дата или время; без смещения — пояс календаря; description, location, attendees). calendar — id, по умолчанию основной.",
+            "description": "Google Календарь. op: calendars, list, create. calendar — id, по умолчанию основной.",
             "inputSchema": {"type": "object", "properties": {
                 "account": account,
                 "op": {"type": "string", "enum": ["calendars", "list", "create"]},
-                "calendar": {"type": "string"}, "from": {"type": "string"}, "to": {"type": "string"},
+                "calendar": {"type": "string"},
+                "from": {"type": "string", "description": "list: ГГГГ-ММ-ДД или с временем и смещением (+03:00); без смещения — UTC; по умолчанию с сегодня"},
+                "to": {"type": "string"},
                 "query": {"type": "string"}, "limit": {"type": "integer"},
                 "summary": {"type": "string"}, "start": {"type": "string"}, "end": {"type": "string"},
                 "description": {"type": "string"}, "location": {"type": "string"},
                 "attendees": {"type": "array", "items": {"type": "string"}},
             }, "required": ["op"]},
         }),
-    ]
+    ];
+    // Отдельно от литерала: полей у xfloat_gmail больше, чем json! берёт разом.
+    let gmail = &mut list[0]["inputSchema"]["properties"];
+    gmail["html"] = json!({"type": "string", "description": "draft, send: письмо с оформлением, как в xfloat_mail_draft"});
+    gmail["attach_paths"] = json!({"type": "array", "items": {"type": "string"},
+        "description": "draft, send: как в xfloat_mail_draft"});
+    list
 }
 
-/// Локальный файл для Google (вложение, загрузка, выгрузка): не каталог
-/// службы и не ключи — их агенту наружу не уносить.
+/// Локальный файл для почты и Google (вложение, загрузка, выгрузка): не
+/// каталог службы и не ключи — их агенту наружу не уносить.
 fn local_path_ok(p: &str, must_exist: bool) -> Result<std::path::PathBuf, String> {
     let raw = std::path::PathBuf::from(p.trim());
     if !raw.is_absolute() {
@@ -938,7 +1113,8 @@ fn local_path_ok(p: &str, must_exist: bool) -> Result<std::path::PathBuf, String
     let data = data.canonicalize().unwrap_or(data);
     for bad in [data, home.join(".ssh"), home.join(".gnupg")] {
         if full.starts_with(&bad) {
-            return Err(format!("{} — закрытая папка: файлы службы xFloat и ключи через Google не передаются", bad.display()));
+            deny_mark();
+            return Err(format!("{} — закрытая папка: файлы службы xFloat и ключи наружу не передаются", bad.display()));
         }
     }
     Ok(full)
@@ -959,6 +1135,56 @@ fn read_local(p: &str) -> Result<(String, String), String> {
     Ok((name, base64::engine::general_purpose::STANDARD.encode(data)))
 }
 
+/// Вложения письма: `attach_paths` (список) и `attach_path` (один файл)
+/// → `[{name, data_b64}]` для службы. Размеры сверяются до чтения: ради
+/// отказа 25 МБ в память не берём.
+fn attach_files(a: &Value) -> Result<Option<Value>, String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut add = |v: &Value| match v.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => {
+            paths.push(p.to_string());
+            Ok(())
+        }
+        None => Err("attach_paths — список абсолютных путей к файлам".to_string()),
+    };
+    match a.get("attach_paths") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(l)) => {
+            for v in l {
+                add(v)?;
+            }
+        }
+        Some(v) => add(v)?,
+    }
+    if let Some(v) = a.get("attach_path").filter(|v| v.as_str().is_some_and(|p| !p.trim().is_empty())) {
+        add(v)?;
+    }
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    if paths.len() > crate::mail::MAX_FILES {
+        return Err(format!("вложений больше {}", crate::mail::MAX_FILES));
+    }
+    let mut total = 0u64;
+    for p in &paths {
+        let full = local_path_ok(p, true)?;
+        let meta = std::fs::metadata(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} — не файл", full.display()));
+        }
+        total += meta.len();
+    }
+    if total > crate::mail::ATTACH_CAP as u64 {
+        return Err("вложения вместе больше 25 МБ".into());
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let (name, b64) = read_local(p)?;
+        out.push(json!({"name": name, "data_b64": b64}));
+    }
+    Ok(Some(json!(out)))
+}
+
 /// xfloat_gmail / drive / docs / sheets / calendar → служба (`mcp_google`).
 /// Файлы с диска читает и пишет этот процесс — с правами самого агента;
 /// служба чужих путей не открывает.
@@ -969,12 +1195,15 @@ fn google(name: &str, a: &Value) -> Value {
     req["tool"] = json!(name.trim_start_matches("xfloat_"));
     let op = a.get("op").and_then(Value::as_str).unwrap_or("");
     let path_of = |k: &str| a.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
-    if name == "xfloat_gmail" && op == "send" {
-        if let Some(p) = path_of("attach_path") {
-            match read_local(&p) {
-                Ok((n, b)) => req["attachment"] = json!({"name": n, "data_b64": b}),
-                Err(e) => return fail(e),
-            }
+    if name == "xfloat_gmail" && matches!(op, "send" | "draft") {
+        match attach_files(a) {
+            Ok(Some(list)) => req["attachments"] = list,
+            Ok(None) => {}
+            Err(e) => return fail(e),
+        }
+        if let Some(m) = req.as_object_mut() {
+            m.remove("attach_path");
+            m.remove("attach_paths");
         }
     }
     if name == "xfloat_drive" && op == "upload" && a.get("content").is_none() {
@@ -1029,7 +1258,7 @@ fn google(name: &str, a: &Value) -> Value {
 fn journal_tool() -> Value {
     json!({
         "name": "xfloat_journal",
-        "description": "Твои собственные действия через xFloat по журналу службы: что, когда, с какими записями, удалось ли. Свежие первыми. Чужих действий и значений секретов в ответе нет.",
+        "description": "Твои действия через xFloat по журналу: что, когда, с какими записями, чем кончилось. Свежие первыми.",
         "inputSchema": {"type": "object", "properties": {
             "since": {"type": "string", "description": "С какой даты: ГГГГ-ММ-ДД (или unix-секунды числом)"},
             "limit": {"type": "integer", "description": "Сколько строк, 1–500; по умолчанию 50"},
@@ -1043,7 +1272,7 @@ fn people_key_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "xfloat_keys_list",
-            "description": "Кто пускается на сервер записи: authorized_keys по аккаунтам, у каждой строки — чья она (ours — ключ xFloat, backup — резервный YubiKey, person — человек из «Людей», unknown — неизвестный) и отпечаток. Чужие аккаунты читаются через root/sudo входа записи.",
+            "description": "Кто пускается на сервер записи: строки authorized_keys по аккаунтам с владельцем (ours, backup, person, unknown) и отпечатком.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
                 "access": {"type": "string", "description": "id SSH-входа, если их несколько"},
@@ -1051,7 +1280,7 @@ fn people_key_tools() -> Vec<Value> {
         }),
         json!({
             "name": "xfloat_key_grant",
-            "description": "Выдать человеку из «Людей» вход на сервер записи: его открытые ключи лягут в authorized_keys аккаунта login (нет аккаунта — будет заведён без прав; пусто — аккаунт входа записи). Повтор безопасен. Каждый раз владелец подтверждает в окне xFloat (ждём до 2 минут). Нужна разрешённая правка.",
+            "description": "Выдать человеку из «Людей» вход на сервер его собственным ключом (аккаунт login). Владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
                 "access": {"type": "string", "description": "id SSH-входа, если их несколько"},
@@ -1061,7 +1290,7 @@ fn people_key_tools() -> Vec<Value> {
         }),
         json!({
             "name": "xfloat_key_revoke",
-            "description": "Отозвать вход: убрать из authorized_keys строки ключей человека (person) или одну по отпечатку (fingerprint), прочие строки остаются. Без login — во всех читаемых аккаунтах. Ключи xFloat и резервов так не отзываются. Каждый раз владелец подтверждает в окне xFloat. Нужна разрешённая правка.",
+            "description": "Убрать с сервера ключи человека (person) или одну строку по отпечатку (fingerprint). Владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
                 "record": {"type": "string"},
                 "access": {"type": "string", "description": "id SSH-входа, если их несколько"},
@@ -1075,38 +1304,38 @@ fn people_key_tools() -> Vec<Value> {
 
 /// «Поделиться» записями с человеком: файл одним каналом, пароль — другим.
 fn share_tool() -> Value {
-    let via = json!({"description": "Уточнить канал: \"tg\" или \"mail\" (адрес и чат возьмутся из карточки человека) либо {kind, account, chat | to} — какой аккаунт/ящик, чат, адрес. Вид канала должен совпадать с mode.",
+    let via = json!({"description": "Канал: tg или mail (адрес и чат — из карточки человека) либо {kind, account, chat | to}",
         "oneOf": [{"type": "string", "enum": ["tg", "mail"]},
                   {"type": "object", "properties": {
                       "kind": {"type": "string", "enum": ["tg", "mail"]},
-                      "account": {"type": "string", "description": "Аккаунт/бот Telegram или ящик почты владельца"},
+                      "account": {"type": "string", "description": "Аккаунт, бот или ящик владельца"},
                       "chat": {"type": "string", "description": "id чата или точное название"},
                       "to": {"type": "string", "description": "Адрес почты"}}}]});
     json!({
         "name": "xfloat_share",
-        "description": "Поделиться записями с человеком: xFloat соберёт шифрованный файл и отправит его одним каналом (Telegram или почта), а пароль к файлу — другим; способ — mode. Карточка едет целиком: все входы с паролями, кодами 2FA и закрытыми ключами SSH. Ни секретов, ни пароля ты не видишь. Каждую передачу владелец подтверждает в xFloat (видит записи, получателя и каналы), ждём до 2 минут. Сначала dry_run=true. Кому можно — list_people=true.",
+        "description": "Передать записи человеку: шифрованный файл одним каналом, пароль к нему — другим (mode). Секретов и пароля ты не видишь. Сначала dry_run=true; владелец подтверждает. list_people=true — кому можно.",
         "inputSchema": {"type": "object", "properties": {
-                "message": {"type": "string", "description": "Сообщение получателю к файлу — инструкция (как подключиться, что где): уйдёт в письмо/сообщение С ФАЙЛОМ, до 500 знаков. Секретов сюда не пиши — они в самих записях"},
-            "records": {"type": "array", "items": {"type": "string"}, "description": "Имена записей из xfloat_search (в пределах твоего доступа)"},
-            "person": {"type": "string", "description": "id или точное ФИО из справочника «Люди»"},
-            "new_person": {"type": "object", "description": "Нового человека — если его нет в справочнике; заведётся после «да» владельца",
+                "message": {"type": "string", "description": "Сообщение получателю к файлу: как подключиться; до 500 знаков, без секретов"},
+            "records": {"type": "array", "items": {"type": "string"}, "description": "Имена записей из твоего доступа"},
+            "person": {"type": "string", "description": "id или точное ФИО из «Людей»"},
+            "new_person": {"type": "object", "description": "Если человека нет в «Людях»; заведётся после «да» владельца",
                 "properties": {
                     "name": {"type": "string", "description": "ФИО"},
-                    "position": {"type": "string", "description": "Должность, если есть"},
+                    "position": {"type": "string"},
                     "telegram": {"type": "object", "properties": {
-                        "account": {"type": "string", "description": "account из xfloat_tg_chats"},
+                        "account": {"type": "string"},
                         "chat": {"type": "string", "description": "id чата из xfloat_tg_chats"},
                         "title": {"type": "string"}}},
                     "email": {"type": "string"}},
                 "required": ["name"]},
             "file_via": via.clone(),
             "phrase_via": via,
-            "same_channel": {"type": "boolean", "description": "Без mode: разрешить файл и пароль одним каналом (небезопасно; владелец увидит предупреждение)"},
+            "same_channel": {"type": "boolean", "description": "Без mode: разрешить один канал для файла и пароля"},
             "mode": {"type": "string", "enum": ["tg_mail", "mail_tg", "tg_two", "tg_one", "mail_two", "mail_one"],
-                "description": "Как отправить: tg_mail — файл Telegram, пароль почтой (по умолчанию); mail_tg — наоборот; tg_two — оба в Telegram двумя сообщениями; tg_one — одним сообщением Telegram (пароль в подписи к файлу); mail_two — почтой двумя письмами; mail_one — одним письмом. Последние четыре — только если владелец сам попросил: согласие на один канал в самом режиме, владелец увидит предупреждение"},
-            "together": {"type": "boolean", "description": "Без mode: файл и пароль одним письмом (почта) или одним сообщением (Telegram) — тот же аккаунт и адресат; нужен и same_channel=true"},
-            "dry_run": {"type": "boolean", "description": "Только проверить и показать, что уйдёт"},
-            "list_people": {"type": "boolean", "description": "Показать справочник: id, ФИО, должность, какие каналы есть"},
+                "description": "tg_mail (по умолчанию) — файл в Telegram, пароль почтой; mail_tg — наоборот; остальные — один канал, только по просьбе владельца"},
+            "together": {"type": "boolean", "description": "Без mode: одним письмом или сообщением; нужен и same_channel=true"},
+            "dry_run": {"type": "boolean", "description": "Только показать, что уйдёт"},
+            "list_people": {"type": "boolean", "description": "Показать «Людей»: id, ФИО, каналы"},
         }},
     })
 }
@@ -1153,61 +1382,72 @@ fn mail_tools() -> Value {
     json!([
         {
             "name": "xfloat_mail_folders",
-            "description": "Папки почтового ящика владельца. Нужен доступ ко всему ящику (владелец выдаёт почту отдельно от секретов). Неизвестный account — в ответе список ящиков.",
+            "description": "Папки почтового ящика владельца. Нужен доступ ко всему ящику.",
             "inputSchema": {"type": "object", "properties": {
-                "account": {"type": "string", "description": "Ящик: короткое имя (gmail), адрес или подпись"},
-            }, "required": ["account"]},
+                "account": {"type": "string", "description": "Ящик: имя (gmail), адрес или подпись; один ящик — можно не указывать"},
+            }},
         },
         {
             "name": "xfloat_mail_search",
-            "description": "Найти письма в папке: заголовки (uid, от кого, кому, тема, дата, прочитано), новые первыми. Письма не помечаются прочитанными. Пустые условия — последние письма папки.",
+            "description": "Письма в папке: uid, от кого, кому, тема, дата; новые первыми. Без условий — последние письма.",
             "inputSchema": {"type": "object", "properties": {
                 "account": {"type": "string"},
-                "folder": {"type": "string", "description": "Папка как в xfloat_mail_folders; по умолчанию INBOX"},
+                "folder": {"type": "string", "description": "Имя папки, роль (inbox, sent, drafts, trash, junk, archive) или * — все папки; по умолчанию inbox"},
                 "query": {"type": "string", "description": "Текст в письме (тема, адреса, тело)"},
                 "from": {"type": "string", "description": "Отправитель: адрес или часть имени"},
                 "since": {"type": "string", "description": "Не раньше даты, ГГГГ-ММ-ДД"},
                 "limit": {"type": "integer", "description": "Сколько писем, по умолчанию 20, не больше 100"},
-            }, "required": ["account"]},
+            }},
         },
         {
             "name": "xfloat_mail_read",
-            "description": "Прочитать письмо по uid из xfloat_mail_search: заголовки и текст (HTML сведён к тексту, до 64 КБ), вложения — только имена и размеры. Письмо не помечается прочитанным.",
+            "description": "Письмо по uid из поиска: заголовки, текст, список вложений; с save_dir — и сами файлы. Прочитанным не помечается.",
             "inputSchema": {"type": "object", "properties": {
                 "account": {"type": "string"},
-                "folder": {"type": "string", "description": "По умолчанию INBOX"},
-                "uid": {"description": "uid из xfloat_mail_search как есть: число, у ящиков Exchange (EWS) — строка",
+                "folder": {"type": "string", "description": "Имя или роль; по умолчанию inbox"},
+                "uid": {"description": "uid из поиска как есть: число, у Exchange — строка",
                         "oneOf": [{"type": "integer"}, {"type": "string"}]},
-            }, "required": ["account", "uid"]},
+                "save_dir": {"type": "string", "description": "Папка для вложений (абсолютный путь), до 25 МБ"},
+                "attachment": {"type": "string", "description": "С save_dir: только это вложение, по имени"},
+            }, "required": ["uid"]},
         },
         {
             "name": "xfloat_mail_draft",
-            "description": "Положить письмо в черновики ящика владельца. Никуда не уходит: владелец сам решит, отправлять ли. Лучший способ ответить на письмо.",
+            "description": "Положить письмо в черновики ящика: никуда не уходит, владелец решит сам.",
             "inputSchema": {"type": "object", "properties": {
                 "account": {"type": "string"},
                 "to": {"type": "string", "description": "Адресаты через запятую"},
                 "cc": {"type": "string"},
                 "subject": {"type": "string"},
-                "text": {"type": "string", "description": "Текст письма (обычный текст)"},
-            }, "required": ["account", "subject", "text"]},
+                "text": {"type": "string", "description": "Текст письма (обычный текст). С html не обязателен"},
+                "html": {"type": "string", "description": "Письмо с оформлением: таблицы, жирный, списки, ссылки. Без скриптов, форм, картинок и стилей по ссылке"},
+                "attach_paths": {"type": "array", "items": {"type": "string"}, "description": "Локальные файлы-вложения, абсолютные пути; вместе до 25 МБ"},
+                "reply_to_uid": {"description": "Ответ в цепочке: uid исходного письма; тема и адресат — от него"},
+                "reply_folder": {"type": "string", "description": "Папка исходного письма; по умолчанию inbox"},
+                "replace_uid": {"description": "uid своего прошлого черновика: новый его заменит"},
+            }},
         },
         {
             "name": "xfloat_mail_send",
-            "description": "Отправить письмо от имени владельца. Каждую отправку владелец подтверждает в xFloat (видит адресатов, тему и начало текста); без ответа за 2 минуты — отказ. Если не уверен — xfloat_mail_draft.",
+            "description": "Отправить письмо от имени владельца. Каждую отправку он подтверждает: видит адресатов, тему, вложения и начало текста.",
             "inputSchema": {"type": "object", "properties": {
                 "account": {"type": "string"},
                 "to": {"type": "string", "description": "Адресаты через запятую"},
                 "cc": {"type": "string"},
                 "subject": {"type": "string"},
-                "text": {"type": "string"},
-            }, "required": ["account", "to", "subject", "text"]},
+                "text": {"type": "string", "description": "Обычный текст. С html не обязателен"},
+                "html": {"type": "string", "description": "Как в xfloat_mail_draft"},
+                "attach_paths": {"type": "array", "items": {"type": "string"}, "description": "Как в xfloat_mail_draft"},
+                "reply_to_uid": {"description": "Как в xfloat_mail_draft"},
+                "reply_folder": {"type": "string"},
+            }},
         },
         {
             "name": "xfloat_mail_move",
-            "description": "Переложить письма в другую папку: по списку uid из xfloat_mail_search или по условиям filter. Без dry_run владелец подтверждает каждое перемещение (видит число, папки и первые темы). Не больше 500 писем за раз; остальное — повтором.",
+            "description": "Переложить письма в другую папку: по uid из поиска или по условиям filter. Сначала dry_run=true; без него владелец подтверждает. До 500 писем за раз.",
             "inputSchema": {"type": "object", "properties": {
                 "account": {"type": "string"},
-                "folder": {"type": "string", "description": "Откуда; по умолчанию INBOX"},
+                "folder": {"type": "string", "description": "Откуда: имя или роль; по умолчанию inbox"},
                 "uids": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
                          "description": "uid как в xfloat_mail_search; либо uids, либо filter"},
                 "filter": {"type": "object", "description": "Условия; все заданные должны совпасть", "properties": {
@@ -1217,31 +1457,31 @@ fn mail_tools() -> Value {
                     "older_than_hours": {"type": "integer", "description": "Пришло раньше, чем N часов назад"},
                     "since": {"type": "string", "description": "Не раньше даты, ГГГГ-ММ-ДД"},
                 }},
-                "to": {"type": "string", "description": "Папка как в xfloat_mail_folders; новая: «Счета» — рядом с входящими, «INBOX/Счета» — внутри них"},
+                "to": {"type": "string", "description": "Папка назначения; новая — с create=true («INBOX/Счета» — внутри входящих)"},
                 "create": {"type": "boolean", "description": "Завести папку to, если её нет"},
                 "dry_run": {"type": "boolean", "description": "Только показать, что попадёт; ничего не менять"},
-            }, "required": ["account", "to"]},
+            }, "required": ["to"]},
         },
         {
             "name": "xfloat_mail_delete",
-            "description": "Удалить письма — переложить в корзину ящика (насовсем xFloat не удаляет). Отбор как у xfloat_mail_move. Без dry_run владелец подтверждает каждое удаление.",
+            "description": "Убрать письма в корзину ящика (насовсем xFloat не удаляет). Отбор как у xfloat_mail_move; владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
                 "account": {"type": "string"},
-                "folder": {"type": "string", "description": "Откуда; по умолчанию INBOX"},
+                "folder": {"type": "string", "description": "Откуда: имя или роль; по умолчанию inbox"},
                 "uids": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}},
                 "filter": {"type": "object", "description": "Те же условия, что у xfloat_mail_move"},
                 "dry_run": {"type": "boolean"},
-            }, "required": ["account"]},
+            }},
         },
         {
             "name": "xfloat_mail_rules",
-            "description": "Правила уборки ящика, которые xFloat выполняет сам раз в полчаса, пока Vault открыт: list — список с итогом последнего прогона; add / remove — владелец подтверждает; run — выполнить сейчас (с dry_run — только счёт, без — владелец подтверждает).",
+            "description": "Правила уборки ящика, которые xFloat выполняет сам раз в полчаса: list, add, remove, run. Изменения и прогон без dry_run владелец подтверждает.",
             "inputSchema": {"type": "object", "properties": {
                 "account": {"type": "string"},
                 "op": {"type": "string", "enum": ["list", "add", "remove", "run"]},
                 "rule": {"type": "object", "description": "Для add", "properties": {
                     "name": {"type": "string"},
-                    "folder": {"type": "string", "description": "Откуда; по умолчанию INBOX"},
+                    "folder": {"type": "string", "description": "Откуда: имя или роль (как в поиске); по умолчанию inbox"},
                     "from_contains": {"type": "string"},
                     "subject_starts": {"type": "string"},
                     "subject_contains": {"type": "string"},
@@ -1250,7 +1490,7 @@ fn mail_tools() -> Value {
                 }, "required": ["action"]},
                 "rule_id": {"type": "string", "description": "Для remove; для run — одно правило вместо всех включённых"},
                 "dry_run": {"type": "boolean"},
-            }, "required": ["account", "op"]},
+            }, "required": ["op"]},
         },
     ])
 }
@@ -1341,10 +1581,27 @@ fn ask(mut req: Value) -> Value {
     req["via"] = json!("mcp");
     req["agent"] = json!(agent());
     req["client"] = json!(CLIENT.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    match crate::daemon::call(req) {
+    let r = match crate::daemon::call(req) {
         Ok(v) => v,
         Err(e) => json!({"ok": false, "error": e.to_string()}),
+    };
+    if r.get("denied") == Some(&Value::Bool(true)) {
+        deny_mark();
     }
+    r
+}
+
+thread_local! {
+    static DENIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Отметить отказ xFloat в текущем вызове инструмента.
+pub(crate) fn deny_mark() {
+    DENIED.with(|c| c.set(true));
+}
+
+fn denied() -> bool {
+    DENIED.with(|c| c.get())
 }
 
 fn err_of(r: &Value) -> String {
@@ -1364,15 +1621,21 @@ const WRITE_TOOLS: &[&str] = &["xfloat_add", "xfloat_edit", "xfloat_delete", "xf
 /// секретов не знает. Команду — первые 160 знаков: «что делал агент»
 /// без команды не ответить.
 fn journal(name: &str, a: &Value, out: &Value, secs: u64) {
+    if let Some(log) = journal_req(name, a, out, secs, denied()) {
+        let _ = ask(log);
+    }
+}
+
+fn journal_req(name: &str, a: &Value, out: &Value, secs: u64, refused: bool) -> Option<Value> {
     if matches!(name, "xfloat_guide" | "xfloat_status" | "xfloat_search" | "xfloat_request_access" | "xfloat_setup"
         | "xfloat_journal") {
-        return;
+        return None;
     }
     // Чтение, черновик и отправку пишет служба сама (mail_read / mail_draft
     // / mail_send) — с темой и адресатами, которых здесь не видно. Вторая
     // строка «ИИ поработал» про то же действие была бы дублем в ленте.
     if matches!(name, "xfloat_mail_read" | "xfloat_mail_draft" | "xfloat_mail_send") {
-        return;
+        return None;
     }
     // Уборку служба пишет сама (mail_move / mail_delete / mail_rule /
     // mail_cleanup) — со счётом и папками. Здесь — только пробы и список.
@@ -1380,30 +1643,30 @@ fn journal(name: &str, a: &Value, out: &Value, secs: u64) {
         && a.get("dry_run").and_then(Value::as_bool) != Some(true)
         && !(name == "xfloat_mail_rules" && a.get("op").and_then(Value::as_str).unwrap_or("list") == "list")
     {
-        return;
+        return None;
     }
     // Telegram журналит сама служба (tg_read / tg_send): у неё и решение
     // шлюза, и итог доставки. Вторая запись «ai_use» задвоила бы ленту.
     if name.starts_with("xfloat_tg_") {
-        return;
+        return None;
     }
     // Google журналит служба сама (google_read / change / send / share /
     // delete): с адресами, темами и именами файлов, но без содержимого.
     if matches!(name, "xfloat_gmail" | "xfloat_drive" | "xfloat_docs" | "xfloat_sheets" | "xfloat_calendar") {
-        return;
+        return None;
     }
     // Передачу служба пишет сама одним событием share_sent (кому, что,
     // какими каналами, итог) — и отказы тоже. Здесь — только пробы и
     // взгляд в справочник.
     if name == "xfloat_share" && a.get("dry_run").and_then(Value::as_bool) != Some(true) {
-        return;
+        return None;
     }
     // Удавшуюся правку служба уже записала сама — с тем, ЧТО изменилось.
     // Здесь остаются пробы (dry_run) и отказы.
     let dry = a.get("dry_run").and_then(Value::as_bool) == Some(true);
     let failed = out.get("isError").and_then(Value::as_bool) == Some(true);
     if WRITE_TOOLS.contains(&name) && !dry && !failed {
-        return;
+        return None;
     }
     let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let record = match name {
@@ -1425,7 +1688,6 @@ fn journal(name: &str, a: &Value, out: &Value, secs: u64) {
         "xfloat_person_access" | "xfloat_person_access_revoke" => format!("{} · {}", s("person"),
             if s("record").is_empty() { "все серверы".to_string() } else { s("record") }),
         "xfloat_put_secret" => format!("секрет → {}:{}", s("server"), s("path")),
-        "xfloat_connect" => "соединение для обычного ssh".to_string(),
         "xfloat_copy" => format!("{} {} {} {}", s("direction"), s("local"),
             if s("direction") == "upload" { "→" } else { "←" }, s("remote")),
         "xfloat_web" => [s("action"), s("url"), s("text")].into_iter()
@@ -1467,10 +1729,37 @@ fn journal(name: &str, a: &Value, out: &Value, secs: u64) {
     if secs >= 1 {
         detail.push_str(&format!(" · {secs} с"));
     }
+    let mut log = json!({"action": "mcp_log", "record": record, "ok": !failed});
     if failed {
         detail.push_str(&format!(" · {}", fail_why(out)));
+        log["res"] = json!(if refused { "deny" } else { "err" });
+        // Неудача правки — под тем же событием, что и её удача.
+        if !dry {
+            if let Some(ev) = fail_event(name) {
+                log["ev"] = json!(ev);
+            }
+        }
     }
-    let _ = ask(json!({"action": "mcp_log", "record": record, "detail": detail, "ok": !failed}));
+    log["detail"] = json!(detail);
+    Some(log)
+}
+
+/// Событие журнала, под которым служба пишет УДАЧУ этого инструмента-
+/// правки: неудачу кладём под то же имя.
+fn fail_event(tool: &str) -> Option<&'static str> {
+    crate::audit::event_for(match tool {
+        "xfloat_add" => "mcp_add",
+        "xfloat_edit" => "mcp_edit",
+        "xfloat_delete" => "mcp_delete",
+        "xfloat_move" => "mcp_move",
+        "xfloat_set_secret" => "mcp_set_secret",
+        "xfloat_tag_rename" => "mcp_tag_rename",
+        "xfloat_key_deploy" => "mcp_key_deploy",
+        "xfloat_pw_change" => "mcp_pw_change",
+        "xfloat_key_grant" => "server_key_grant",
+        "xfloat_key_revoke" => "server_key_revoke",
+        _ => return None,
+    })
 }
 
 /// Причина неудачи одной строкой для журнала.
@@ -1486,8 +1775,13 @@ fn fail_why(out: &Value) -> String {
     } else if let Some(l) = pick("код выхода") {
         l.to_string()
     } else {
-        t.lines().next().unwrap_or("").trim().to_string()
+        // Первая непустая строка: ответ, начатый с пустой, давал в журнале
+        // неудачу без причины.
+        t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
     };
+    if why.trim().is_empty() {
+        return "причина не названа".into();
+    }
     why.chars().take(80).collect()
 }
 
@@ -1503,7 +1797,7 @@ fn request_access(reason: &str, role: &str) -> Value {
 fn call_tool(name: &str, a: &Value) -> Value {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     match name {
-        "xfloat_guide" => ok(GUIDE.to_string()),
+        "xfloat_guide" => guide(a),
         "xfloat_status" => status(),
         "xfloat_request_access" => request_access(&s("reason").unwrap_or_default(),
             &s("role").unwrap_or_default()),
@@ -1538,10 +1832,6 @@ fn call_tool(name: &str, a: &Value) -> Value {
                 &s("mode").unwrap_or_default(), a.get("sudo").and_then(Value::as_bool) == Some(true), s("via"),
                 a.get("newline").and_then(Value::as_bool) == Some(true)),
             _ => fail("нужны record, server и path".into()),
-        },
-        "xfloat_connect" => match s("record") {
-            Some(r) => connect(&r, s("access"), s("method"), s("via")),
-            None => fail("нужна record".into()),
         },
         "xfloat_copy" => match (s("record"), s("direction"), s("local"), s("remote")) {
             (Some(r), Some(d), Some(l), Some(m)) => copy(&r, s("access"), s("method"), s("via"), &d, &l, &m,
@@ -1612,15 +1902,33 @@ fn call_tool(name: &str, a: &Value) -> Value {
         "xfloat_tg_chats" | "xfloat_tg_read" | "xfloat_tg_send" => {
             let mut req = a.clone();
             req["action"] = json!(format!("mcp_{}", name.trim_start_matches("xfloat_")));
+            // Файлы читает и пишет этот процесс — правами агента; службе
+            // уходят байты, а не пути.
+            let save_dir = match save_dir_of(a) {
+                Ok(d) if name == "xfloat_tg_read" => d,
+                Ok(_) => None,
+                Err(e) => return fail(e),
+            };
+            if let Some(m) = req.as_object_mut() {
+                for k in ["save_dir", "attach_paths", "attach_path", "attachments", "attachment", "with_files"] {
+                    m.remove(k);
+                }
+            }
+            if save_dir.is_some() {
+                req["with_files"] = json!(true);
+            }
+            if name == "xfloat_tg_send" {
+                match attach_files(a) {
+                    Ok(Some(list)) => req["attachments"] = list,
+                    Ok(None) => {}
+                    Err(e) => return fail(e),
+                }
+            }
             let r = ask(req);
             if r.get("ok") != Some(&Value::Bool(true)) {
                 return fail(err_of(&r));
             }
-            let mut r = r;
-            if let Some(m) = r.as_object_mut() {
-                m.remove("ok");
-            }
-            ok(serde_json::to_string_pretty(&r).unwrap_or_default())
+            ok(tg_text(r, save_dir.as_deref()))
         }
         "xfloat_reveal" => match (s("record"), s("reason")) {
             (Some(r), Some(why)) => reveal(&r, s("access"), &why),
@@ -1729,9 +2037,35 @@ fn mail(name: &str, a: &Value) -> Value {
     let action = format!("mcp_{}", name.trim_start_matches("xfloat_"));
     let mut req = json!({"action": action});
     for k in ["account", "folder", "query", "from", "since", "limit", "uid", "to", "cc", "subject", "text",
-              "uids", "filter", "create", "dry_run", "op", "rule", "rule_id"] {
+              "uids", "filter", "create", "dry_run", "op", "rule", "rule_id",
+              "reply_to_uid", "reply_folder", "replace_uid"] {
         if let Some(v) = a.get(k) {
             req[k] = v.clone();
+        }
+    }
+    // Оформление и вложения — только письму. Файлы читает этот процесс.
+    if matches!(name, "xfloat_mail_draft" | "xfloat_mail_send") {
+        if let Some(v) = a.get("html") {
+            req["html"] = v.clone();
+        }
+        match attach_files(a) {
+            Ok(Some(list)) => req["attachments"] = list,
+            Ok(None) => {}
+            Err(e) => return fail(e),
+        }
+    }
+    // Вложения письма — в папку агента: её проверяем до похода в ящик.
+    let mut save_dir = None;
+    if name == "xfloat_mail_read" {
+        save_dir = match save_dir_of(a) {
+            Ok(d) => d,
+            Err(e) => return fail(e),
+        };
+        if save_dir.is_some() {
+            req["with_files"] = json!(true);
+            if let Some(v) = a.get("attachment") {
+                req["attachment"] = v.clone();
+            }
         }
     }
     let r = ask(req);
@@ -1746,20 +2080,39 @@ fn mail(name: &str, a: &Value) -> Value {
         }).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
         "xfloat_mail_search" => {
             let list = r["messages"].as_array().cloned().unwrap_or_default();
-            let mut t = format!("{} / {}: {}\n", g(&r, "account"), g(&r, "folder"), list.len());
+            let everywhere = g(&r, "folder") == crate::mail::ALL_FOLDERS;
+            let mut t = if everywhere {
+                format!("{} / все папки ({}): {}\n", g(&r, "account"), r["folders_searched"].as_u64().unwrap_or(0), list.len())
+            } else {
+                format!("{} / {}: {}\n", g(&r, "account"), g(&r, "folder"), list.len())
+            };
             if r["local_filter"] == json!(true) {
                 t.push_str("(сервер не понял поиск по-русски — искали по теме и адресам последних писем)\n");
+            }
+            if everywhere {
+                t.push_str("(без спама и корзины; читать письмо — с его папкой и uid)\n");
+                let failed: Vec<&str> = r["folders_failed"].as_array().map(|l| l.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                if !failed.is_empty() {
+                    t.push_str(&format!("(не открылись: {})\n", failed.join(", ")));
+                }
+                if let Some(n) = r["folders_extra"].as_u64().filter(|n| *n > 0) {
+                    t.push_str(&format!("(ещё {n} папок не смотрели — назови папку)\n"));
+                }
             }
             for m in &list {
                 // uid Exchange — строка: без кавычек JSON, агент передаёт его как есть.
                 let uid = m["uid"].as_str().map(str::to_string).unwrap_or_else(|| m["uid"].to_string());
-                t.push_str(&format!("uid {} · {} · {} · {}{}\n", uid, g(m, "date"), g(m, "from"),
+                let folder = g(m, "folder");
+                let folder = if folder.is_empty() { String::new() } else { format!(" · папка «{folder}»") };
+                t.push_str(&format!("uid {}{} · {} · {} · {}{}\n", uid, folder, g(m, "date"), g(m, "from"),
                     g(m, "subject"), if m["seen"] == json!(false) { " · непрочитано" } else { "" }));
             }
             t
         }
         "xfloat_mail_read" => {
             let m = &r["message"];
+            // Вложения, что просил агент, — в его папку; в чат идут только пути.
+            let saved = save_dir.as_ref().map(|dir| save_files(dir, &r));
             let mut t = format!("От: {}\nКому: {}\n", g(m, "from"), g(m, "to"));
             if !g(m, "cc").is_empty() {
                 t.push_str(&format!("Копия: {}\n", g(m, "cc")));
@@ -1769,6 +2122,9 @@ fn mail(name: &str, a: &Value) -> Value {
                 let names: Vec<String> = att.iter().map(|x| format!("{} ({} Б)", g(x, "name"), x["size"])).collect();
                 t.push_str(&format!("Вложения: {}\n", names.join(", ")));
             }
+            if let Some(lines) = &saved {
+                t.push_str(&if lines.is_empty() { "Сохранять нечего: вложений нет.\n".to_string() } else { format!("{}\n", lines.join("\n")) });
+            }
             t.push('\n');
             t.push_str(&g(m, "text"));
             if m["truncated"] == json!(true) {
@@ -1776,15 +2132,143 @@ fn mail(name: &str, a: &Value) -> Value {
             }
             t
         }
-        "xfloat_mail_draft" => format!("Черновик сохранён в папку «{}».", g(&r, "folder")),
+        "xfloat_mail_draft" => {
+            // uid Exchange — строка: без кавычек JSON, агент передаёт его как есть.
+            let uid = match &r["uid"] {
+                Value::Null => String::new(),
+                Value::String(u) => format!(" uid {u}"),
+                u => format!(" uid {u}"),
+            };
+            let mut t = format!("Черновик сохранён в папку «{}».{}", g(&r, "folder"),
+                if uid.is_empty() { String::new() } else { format!("{uid} — им можно заменить черновик (replace_uid).") });
+            if let Some(n) = r["attachments"].as_u64().filter(|n| *n > 0) {
+                t.push_str(&format!(" Вложений: {n}."));
+            }
+            t.push_str(thread_words(&r));
+            match r["replaced"].as_bool() {
+                Some(true) => t.push_str(" Прежний черновик убран в корзину."),
+                Some(false) => t.push_str(&format!(" Прежний черновик не убран: {}.", g(&r, "replace_error"))),
+                None => {}
+            }
+            t
+        }
         "xfloat_mail_move" | "xfloat_mail_delete" => org_text(&r),
         "xfloat_mail_rules" => rules_text(&r),
-        _ => match &r["sent_copy"] {
+        _ => format!("{}{}", match &r["sent_copy"] {
             Value::String(f) => format!("Отправлено. Копия — в папке «{f}»."),
             Value::Null => "Отправлено.".to_string(),
             v => format!("Отправлено, но копия в «Отправленные» не легла: {}", g(v, "error")),
-        },
+        }, thread_words(&r)),
     })
+}
+
+/// `save_dir` запроса: существующая папка, не закрытая для агента.
+fn save_dir_of(a: &Value) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(dir) = a.get("save_dir").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    match local_path_ok(dir, true) {
+        Ok(full) if full.is_dir() => Ok(Some(full)),
+        Ok(full) => Err(format!("{} — не папка", full.display())),
+        Err(e) => Err(format!("save_dir: {e}")),
+    }
+}
+
+/// Ответ Telegram-инструмента: файлы — в папку агента, в чат — только пути.
+fn tg_text(mut r: Value, save_dir: Option<&std::path::Path>) -> String {
+    let saved = save_dir.map(|dir| save_files(dir, &r));
+    if let Some(m) = r.as_object_mut() {
+        for k in ["ok", "files_skipped"] {
+            m.remove(k);
+        }
+        if let Some(lines) = saved {
+            m.remove("files");
+            m.insert("saved".into(), if lines.is_empty() { json!("файлов в этих сообщениях нет") } else { json!(lines) });
+        }
+    }
+    serde_json::to_string_pretty(&r).unwrap_or_default()
+}
+
+/// Имя файла из письма — в безопасное имя для папки агента. Имя пишет
+/// отправитель письма: путь в нём («../../.zshrc», «C:\\…») не должен
+/// увести файл из выбранной папки, поэтому берём только последнюю часть
+/// и убираем всё, что файловые системы понимают по-своему.
+pub(crate) fn safe_file_name(raw: &str, n: usize) -> String {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut name: String = last
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    name = name.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
+    if name.is_empty() {
+        return format!("вложение-{n}");
+    }
+    // Не длиннее 180 байт: расширение сохраняем, режем середину имени.
+    if name.len() > 180 {
+        let ext = match name.rfind('.') {
+            Some(i) if name.len() - i <= 12 => name[i..].to_string(),
+            _ => String::new(),
+        };
+        let mut end = 180 - ext.len();
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name = format!("{}{ext}", &name[..end]);
+    }
+    name
+}
+
+/// Свободное имя в папке: «отчёт.pdf», «отчёт (2).pdf», … — чужой файл
+/// не перезаписываем.
+fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (2..1000)
+        .map(|k| dir.join(format!("{stem} ({k}){ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(format!("{stem} ({}){ext}", std::process::id())))
+}
+
+/// Сохранить вложения из ответа службы в папку агента. Строки для чата:
+/// куда легло каждое и что не отдали.
+fn save_files(dir: &std::path::Path, r: &Value) -> Vec<String> {
+    use base64::Engine;
+    let mut lines = Vec::new();
+    for (i, f) in r["files"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().enumerate() {
+        let shown = f["name"].as_str().unwrap_or("");
+        let Ok(data) = base64::engine::general_purpose::STANDARD.decode(f["data_b64"].as_str().unwrap_or("")) else {
+            lines.push(format!("Не сохранено: {shown} — содержимое не разобрать"));
+            continue;
+        };
+        let path = free_path(dir, &safe_file_name(shown, i + 1));
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        match open.open(&path).and_then(|mut h| std::io::Write::write_all(&mut h, &data)) {
+            Ok(()) => lines.push(format!("Сохранено: {} ({})", path.display(), crate::mail::size_words(data.len()))),
+            Err(e) => lines.push(format!("Не сохранено: {shown} — {e}")),
+        }
+    }
+    for s in r["files_skipped"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        lines.push(format!("Не отдано: {}", s.as_str().unwrap_or("")));
+    }
+    lines
+}
+
+/// Про ответ: лёг ли он в цепочку исходного письма.
+fn thread_words(r: &Value) -> &'static str {
+    match r["threaded"].as_bool() {
+        Some(true) => " Ответ — в цепочке исходного письма.",
+        Some(false) => " В цепочку ответ не лёг: сервер не принял заголовки ответа, письмо создано отдельным.",
+        None => "",
+    }
 }
 
 /// Предел вызова: по умолчанию 30 с — большинству команд хватает с
@@ -1820,17 +2304,51 @@ fn status() -> Value {
             if g["crit"].as_bool() == Some(true) {
                 t.push_str(" Одно касание на весь срок: критичные записи и правки идут без касания ключа.");
             }
+            t.push_str(&pass_words(&g["pass"]));
             let words = |k: &str| -> String {
                 let l: Vec<&str> = g[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                 if l.is_empty() { "закрыт".into() } else if l.contains(&"*") { "все".into() } else { l.join(", ") }
             };
             t.push_str(&format!(" Telegram: {}. Почта: {}. Google: {}.", words("tg"), words("mail"), words("google")));
+            t.push_str(&mailboxes_words(g));
         }
         _ => t.push_str(
             "Доступа у тебя нет. Вызови xfloat_request_access с коротким «зачем» — у владельца появится запрос с твоим именем; он подтвердит PIN и касанием ключа.",
         ),
     }
     ok(t)
+}
+
+/// Пропуск на серверы — одной фразой в статусе.
+fn pass_words(p: &Value) -> String {
+    if p["valid"].as_bool() != Some(true) {
+        return String::new();
+    }
+    " Пропуск на серверы выдан: обычный `ssh логин@адрес` входит сам, без касаний ключа, пока действует доступ \
+     (свои ControlPath/ControlMaster/-S не добавляй).".into()
+}
+
+/// Ящики в статусе: агенту не надо угадывать ни имя ящика, ни имена папок.
+fn mailboxes_words(g: &Value) -> String {
+    let list = g["mailboxes"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return String::new();
+    }
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let boxes: Vec<String> = list.iter().map(|b| {
+        let roles = s(b, "roles");
+        if roles.is_empty() { format!("{} — {}", s(b, "id"), s(b, "email")) }
+        else { format!("{} — {} ({roles})", s(b, "id"), s(b, "email")) }
+    }).collect();
+    let roles = if list.iter().any(|b| b["whole"].as_bool() == Some(true)) {
+        format!(" Папку можно назвать ролью: {}{}.", crate::mail::ROLES.join(", "),
+            if list.iter().all(|b| b["whole"].as_bool() == Some(true)) { "" } else { " — только в ящике, открытом целиком" })
+    } else {
+        String::new()
+    };
+    format!("\nЯщики: {}.{}{roles}",
+        boxes.join("; "),
+        if list.len() == 1 { " Он один — account можно не указывать." } else { "" })
 }
 
 fn search(a: &Value) -> Value {
@@ -1989,7 +2507,12 @@ fn journal_own(a: &Value) -> Value {
             t.push_str(&format!(": {}", g("detail").replace('\n', "; ")));
         }
         if e["ok"].as_bool() == Some(false) {
-            t.push_str(&crate::f2!(" ({})", " ({})", crate::daemon::t2("не удалось", "failed")));
+            let how = if e["res"].as_str() == Some("err") {
+                crate::daemon::t2("ошибка команды или сервера", "command or server error")
+            } else {
+                crate::daemon::t2("отказ xFloat", "refused by xFloat")
+            };
+            t.push_str(&format!(" ({how})"));
         }
         t.push('\n');
     }
@@ -2038,7 +2561,7 @@ fn totp_code(name: &str, access: Option<&str>, host: &str) -> std::result::Resul
 }
 
 /// Хост, порт и логин из адреса записи/доступа.
-fn target(addr: &str, user: &str) -> Option<(String, u16, String)> {
+pub(crate) fn target(addr: &str, user: &str) -> Option<(String, u16, String)> {
     let mut a = addr.trim();
     if let Some(i) = a.find("://") {
         a = &a[i + 3..];
@@ -2096,8 +2619,17 @@ pub(crate) fn master_sockets(only: Option<&[String]>) -> Vec<std::path::PathBuf>
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        // Флаг удержания — не сокет; им ведает служба (daemon::ssh_hold).
-        if name == ".on" {
+        // Служебные файлы — не сокеты соединений: флаг удержания `.on`
+        // (им ведает служба, daemon::ssh_hold) и сокеты посредников
+        // `.route-<pid>` (mcp_route.rs). Закрыть «всё» и снести посредника
+        // живого агента было бы ошибкой: его ssh снова пошёл бы на ключ.
+        if name.starts_with('.') {
+            continue;
+        }
+        // Ссылка на соединение агента (`h-user@host:port`): само соединение
+        // лежит в каталоге агента и закрывается там. Ссылки подметает
+        // `close_masters`.
+        if name.starts_with(ROUTE_LINK_PREFIX) && p.is_symlink() {
             continue;
         }
         if p.is_dir() {
@@ -2105,7 +2637,7 @@ pub(crate) fn master_sockets(only: Option<&[String]>) -> Vec<std::path::PathBuf>
                 continue;
             }
             if let Ok(sub) = std::fs::read_dir(&p) {
-                // hosts.conf — имена для обычного ssh (xfloat_connect), не сокет.
+                // hosts.conf — имена для обычного ssh, не сокет.
                 out.extend(sub.flatten().map(|x| x.path())
                     .filter(|x| x.extension().is_none_or(|e| e != "conf"))
                     .filter(|x| !x.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))));
@@ -2145,7 +2677,9 @@ pub fn close_masters(only: Option<&[String]>) -> usize {
                 // Логи соединений (.имя.log) — служба их уже разобрала.
                 if let Ok(sub) = std::fs::read_dir(e.path()) {
                     for f in sub.flatten() {
-                        if f.file_name().to_string_lossy().ends_with(".log") {
+                        let n = f.file_name().to_string_lossy().into_owned();
+                        // .out — вывод прерванной попытки входа (spawn_master).
+                        if n.ends_with(".log") || (n.starts_with(".connect-") && n.ends_with(".out")) {
                             let _ = std::fs::remove_file(f.path());
                         }
                     }
@@ -2153,6 +2687,16 @@ pub fn close_masters(only: Option<&[String]>) -> usize {
             }
             if e.path().is_dir() {
                 let _ = std::fs::remove_dir(e.path());
+            }
+        }
+    }
+    // Ссылки `h-…`, чьё соединение закрыто, — прочь: иначе обычный ssh
+    // агента упирался бы в мёртвый путь.
+    if let Ok(rd) = std::fs::read_dir(cm_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if e.file_name().to_string_lossy().starts_with(ROUTE_LINK_PREFIX) && p.is_symlink() && !p.exists() {
+                let _ = std::fs::remove_file(&p);
             }
         }
     }
@@ -2207,9 +2751,27 @@ fn write_alias(dir: &std::path::Path, alias: &str, block: &str) -> std::io::Resu
         .filter(|b| b.lines().next() != Some(&format!("Host {alias}")))
         .map(|b| format!("{b}\n")).collect();
     blocks.push(block.to_string());
-    std::fs::write(&f, blocks.join("\n"))?;
+    let new = blocks.join("\n");
+    if new == old {
+        return Ok(());
+    }
+    replace_file(&f, &new)
+}
+
+fn replace_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use crate::plat::fs::PermissionsExt;
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600))
+    // Ссылка (так держат конфиг в dotfiles) — меняем сам файл, не ссылку.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = real.with_file_name(format!(".{name}.xfloat-{}", std::process::id()));
+    let put = || -> std::io::Result<()> {
+        std::fs::write(&tmp, text)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, &real)
+    };
+    put().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Строка `Include` в НАЧАЛЕ ~/.ssh/config: имена агентов должны быть
@@ -2226,9 +2788,18 @@ fn ensure_include() -> std::io::Result<()> {
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(&f, format!("{head}{text}"))?;
-    use crate::plat::fs::PermissionsExt;
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600))
+    replace_file(&f, &format!("{head}{text}"))
+}
+
+fn own_hop(opt: &str) -> Option<String> {
+    const OWN: &str = "ssh -o ControlMaster=no -o ControlPath=none ";
+    if let Some(rest) = opt.strip_prefix("ProxyCommand=ssh ") {
+        return Some(format!("ProxyCommand={OWN}{rest}"));
+    }
+    let (user, addr) = opt.strip_prefix("ProxyJump=")?.split_once('@')?;
+    let (host, port) = addr.rsplit_once(':')?;
+    let w = |x: &str| crate::sshkey::sh_word(x);
+    Some(format!("ProxyCommand={OWN}-p {} -l {} -W '[%h]:%p' {}", w(port), w(user), w(host)))
 }
 
 /// Команда входа (`ssh … user@host команда`, возможно через sshpass) →
@@ -2256,16 +2827,29 @@ fn master_from(ssh: &Command, sock: &std::path::Path, secs: u64) -> Result<Comma
     }
     // Подробный лог мастера: в нём строка на каждый сеанс по соединению
     // с текстом команды — служба переносит их в журнал (cmd_log_tick).
-    let log = sock.with_file_name(format!(".{}.log",
-        sock.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    let log = master_log(sock);
     out.extend(["-M".into(), "-N".into(), "-f".into(),
         "-E".into(), log.display().to_string(),
         "-o".into(), "LogLevel=DEBUG2".into(),
         "-o".into(), "ControlMaster=yes".into(),
         "-o".into(), format!("ControlPath={}", sock.display()),
         "-o".into(), format!("ControlPersist={secs}"),
-        "-o".into(), "ServerAliveInterval=30".into(),
+        // Мёртвую сеть (сон компьютера, обрыв VPN) мастер замечает за
+        // 45 секунд и выходит сам; раньше — за полторы минуты, и сеансы
+        // агента всё это время висели.
+        "-o".into(), "ServerAliveInterval=15".into(),
+        "-o".into(), "ServerAliveCountMax=3".into(),
         dest]);
+    if !prog.ends_with("ssh") {
+        if let Some(i) = out.iter().position(|a| a == "ssh") {
+            out.splice(i..=i, ["/bin/sh", "-c", "trap '' HUP; exec ssh \"$@\"", "xfloat-master"].map(String::from));
+        }
+        for x in out.iter_mut() {
+            if let Some(own) = own_hop(x) {
+                *x = own;
+            }
+        }
+    }
     let mut c = Command::new(prog);
     c.args(&out);
     for (k, v) in ssh.get_envs() {
@@ -2276,18 +2860,61 @@ fn master_from(ssh: &Command, sock: &std::path::Path, secs: u64) -> Result<Comma
     Ok(c)
 }
 
+/// Подробный журнал мастера этого соединения (`ssh -E`): `.имя.log` рядом
+/// с сокетом. Его же читает служба (cmd_log_tick).
+fn master_log(sock: &std::path::Path) -> std::path::PathBuf {
+    sock.with_file_name(format!(".{}.log",
+        sock.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+}
+
+fn own_log_tail(log: &std::path::Path, from: u64) -> String {
+    let Ok(bytes) = std::fs::read(log) else { return String::new() };
+    // Журнал короче, чем был, — его пересоздали: тогда он весь от этой попытки.
+    let fresh = bytes.get(from as usize..).unwrap_or(&bytes);
+    let text = String::from_utf8_lossy(fresh);
+    let lines: Vec<&str> = text.lines().map(str::trim_end)
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("debug"))
+        .collect();
+    let tail = lines[lines.len().saturating_sub(12)..].join("\n");
+    let n = tail.chars().count();
+    if n > 1500 { tail.chars().skip(n - 1500).collect() } else { tail }
+}
+
+/// Что сказать агенту, когда ключ xFloat отказал в подписи: сам текст ssh
+/// («agent refused operation») причины не называет.
+fn sign_refused_hint(out: &str) -> &'static str {
+    if out.contains("agent refused operation") {
+        "\nКлюч xFloat отказал в подписи: Vault заперт или ключ просит PIN. Скажи владельцу открыть xFloat и ввести PIN, потом повтори."
+    } else {
+        ""
+    }
+}
+
 /// Запустить мастер (`ssh -M -N -f`) и дождаться, пока он уйдёт в фон.
 ///
 /// Не через `report_in`: фоновый ssh наследует выводы, и чтение «до
 /// конца» ждало бы смерти соединения. Вывод — в файл, ждём только
 /// первый процесс (он выходит сразу после входа). Ошибку ssh отдаём
 /// текстом, секреты из неё вычищены.
-fn spawn_master(mut cmd: Command, dir: &std::path::Path, secrets: &[(String, String)]) -> Result<(), String> {
-    let log = dir.join(".connect.log");
+fn spawn_master(mut cmd: Command, sock: &std::path::Path, secrets: &[(String, String)]) -> Result<(), String> {
+    let dir = sock.parent().unwrap_or(std::path::Path::new("."));
+    // Свой файл на каждый вызов: под одним доступом соединения открывают
+    // несколько чатов сразу, общий файл они затирали бы друг другу. Не
+    // `.log` — такие служба читает как журналы соединений.
+    let log = dir.join(format!(".connect-{}-{}.out", std::process::id(),
+        sock.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    let own = master_log(sock);
+    let before = std::fs::metadata(&own).map(|m| m.len()).unwrap_or(0);
     let f = std::fs::File::create(&log).map_err(|e| format!("журнал входа: {e}"))?;
     let f2 = f.try_clone().map_err(|e| e.to_string())?;
     cmd.stdin(Stdio::null()).stdout(f).stderr(f2);
-    let mut ch = cmd.spawn().map_err(|e| format!("ssh не запустился: {e}"))?;
+    let mut ch = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&log);
+            return Err(format!("ssh не запустился: {e}"));
+        }
+    };
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let st = loop {
         match ch.try_wait() {
@@ -2305,31 +2932,52 @@ fn spawn_master(mut cmd: Command, dir: &std::path::Path, secrets: &[(String, Str
         Some(s) if s.success() => Ok(()),
         Some(s) => {
             // С -E ssh пишет причину отказа в свой лог, а не в stderr.
-            let why: String = std::fs::read_dir(dir).into_iter().flatten().flatten()
-                .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
-                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-                .flat_map(|t| t.lines().filter(|l| !l.starts_with("debug")).map(str::to_string).collect::<Vec<_>>())
-                .collect::<Vec<_>>().join("\n");
-            Err(format!("код выхода {}\n--- stderr ---\n{}", s.code().unwrap_or(-1),
-                clean(&format!("{}\n{why}", out.trim()), secrets).trim()))
+            let why = own_log_tail(&own, before);
+            let text = clean(&format!("{}\n{why}", out.trim()), secrets);
+            Err(format!("код выхода {}\n--- stderr ---\n{}{}", s.code().unwrap_or(-1),
+                text.trim(), sign_refused_hint(&text)))
         }
         None => Err("вход не завершился за 60 с (касание ключа? сеть?)".into()),
     }
 }
 
-/// `xfloat_connect` (п. 15): xFloat открывает соединение, агент дальше
-/// работает обычным `ssh <имя>`. Вход — тот же, что у xfloat_ssh (ключ
-/// или пароль записи, «ходить через»); пароль остаётся у xFloat.
-fn connect(record: &str, access: Option<String>, method: Option<String>, via: Option<String>) -> Value {
+/// Фоновое соединение отвечает на проверку — ждём не дольше `limit`.
+fn master_answers(sock: &std::path::Path, alias: &str, limit: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + limit;
+    loop {
+        let ok = Command::new("ssh").args(["-O", "check", "-o"]).arg(format!("ControlPath={}", sock.display()))
+            .arg(alias).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map(|s| s.success()).unwrap_or(false);
+        if ok {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+/// Открытое соединение: сокет мастера и каким входом открыто.
+struct Conn {
+    sock: std::path::PathBuf,
+    /// Открыто этим вызовом (а не найдено готовым с прошлого раза).
+    opened: bool,
+    /// Вход ключом, а не паролем записи.
+    by_key: bool,
+}
+
+fn connect_open(record: &str, access: Option<String>, method: Option<String>, via: Option<String>)
+    -> std::result::Result<Conn, Value> {
     if cfg!(windows) {
-        return fail("на Windows обычный ssh по соединению xFloat не работает (нет ControlMaster) — используй xfloat_ssh".into());
+        return Err(fail("на Windows обычный ssh по соединению xFloat не работает (нет ControlMaster) — используй xfloat_ssh".into()));
     }
     let Some((secs, dir)) = grant_cm() else {
-        return fail("доступа нет — сначала xfloat_request_access".into());
+        return Err(fail("доступа нет — сначала xfloat_request_access".into()));
     };
     let p = match ssh_plan(record, "true", access, method, false, via) {
         Ok(p) => p,
-        Err(e) => return fail(e),
+        Err(e) => return Err(fail(e)),
     };
     // Куда идём — из готового плана: последний аргумент перед командой.
     let args: Vec<String> = p.cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -2339,7 +2987,7 @@ fn connect(record: &str, access: Option<String>, method: Option<String>, via: Op
     let port = args.iter().position(|a| a == "-p").and_then(|i| args.get(i + 1))
         .and_then(|x| x.parse::<u16>().ok()).unwrap_or(22);
     if host.is_empty() {
-        return fail(format!("у записи «{record}» нет адреса сервера"));
+        return Err(fail(format!("у записи «{record}» нет адреса сервера")));
     }
     let alias = alias_for(&user, &host, port);
     let ok_dirs = std::fs::create_dir_all(&dir).is_ok() && {
@@ -2348,7 +2996,7 @@ fn connect(record: &str, access: Option<String>, method: Option<String>, via: Op
         perm(&cm_dir()) && perm(&dir)
     };
     if !ok_dirs {
-        return fail(format!("не создать каталог соединений {}", dir.display()));
+        return Err(fail(format!("не создать каталог соединений {}", dir.display())));
     }
     let sock = dir.join(&alias);
     // Соединение уже есть — вернуть имя, не входя заново.
@@ -2359,28 +3007,28 @@ fn connect(record: &str, access: Option<String>, method: Option<String>, via: Op
         let _ = std::fs::remove_file(&sock);
         let cmd = match master_from(&p.cmd, &sock, secs) {
             Ok(c) => c,
-            Err(e) => return fail(e),
+            Err(e) => return Err(fail(e)),
         };
-        if let Err(e) = spawn_master(cmd, &dir, &p.secrets) {
+        if let Err(e) = spawn_master(cmd, &sock, &p.secrets) {
             let r = fail(format!("{}\nсоединение не открылось: {e}", p.what));
-            return match hostkey_gate(&r, record) {
+            return Err(match hostkey_gate(&r, record) {
                 Some(Err(e2)) => fail(format!("{}\n{e2}", p.what)),
-                Some(Ok(())) => fail("новому ключу сервера доверено — вызови xfloat_connect ещё раз".into()),
+                Some(Ok(())) => fail("новому ключу сервера доверено — повтори команду".into()),
                 None => r,
-            };
+            });
+        }
+        // Вход прошёл — но отдаём соединение, только когда оно отвечает:
+        // имя, за которым никого нет, уводит ssh агента мимо xFloat.
+        if !master_answers(&sock, &alias, std::time::Duration::from_secs(3)) {
+            let _ = std::fs::remove_file(&sock);
+            return Err(fail(format!("{}\nсоединение открылось и тут же закрылось — повтори", p.what)));
         }
     }
     if let Err(e) = write_alias(&dir, &alias, &alias_block(&alias, &user, &host, port, &sock))
         .and_then(|_| ensure_include()) {
-        return fail(format!("соединение открыто, но имя не записать в ~/.ssh: {e}"));
+        return Err(fail(format!("соединение открыто, но имя не записать в ~/.ssh: {e}")));
     }
-    let mins = secs.div_ceil(60);
-    ok(format!("Соединение открыто: {}.\nИмя для обычного ssh: {alias}\n\
-        Примеры: ssh {alias} 'uptime' · scp файл {alias}:/tmp/ · rsync -a папка/ {alias}:/srv/ · \
-        git clone {alias}:/srv/repo.git\n\
-        Живёт, пока действует доступ (до {mins} мин) — отзыв закроет его сразу, тогда вызови xfloat_connect снова. \
-        Каждая команда по этому имени попадает в журнал владельца.",
-        p.what))
+    Ok(Conn { sock, opened: !alive, by_key: p.secrets.is_empty() })
 }
 
 /// Хост, порт и логин SSH-входа записи — для `via` (промежуточный хост);
@@ -2971,9 +3619,9 @@ pub(crate) const SHELL_WORD: &str = "Windows PowerShell 5.1";
 
 fn run_description() -> String {
     if cfg!(windows) {
-        "Выполнить локальную команду Windows PowerShell 5.1 (powershell -NoProfile -NonInteractive; не sh!) с секретами из Секретов в переменных окружения ($env:DB_PASS): secrets = {\"DB_PASS\": \"Имя записи\"} или \"Имя записи#id-доступа\". Значения в выводе вычищаются. Не выводи секреты намеренно. Команда идёт в задании Windows: всё дерево процессов гибнет по пределу времени, буфер обмена закрыт, SSH_AUTH_SOCK убран, ssh-agent xFloat таким командам не подписывает — на серверы ходи через xfloat_ssh. Файловой песочницы на Windows нет.".into()
+        "Локальная команда Windows PowerShell 5.1 (не sh) с секретами записей в переменных окружения ($env:DB_PASS): secrets = {DB_PASS: «Запись» или «Запись#id-входа»}. Значения в выводе вычищаются. На серверы — через xfloat_ssh.".into()
     } else {
-        "Выполнить локальную команду (sh -c) с секретами из Секретов в переменных окружения: secrets = {\"DB_PASS\": \"Имя записи\"} или \"Имя записи#id-доступа\". Значения в выводе вычищаются. Не выводи секреты намеренно. Команда идёт в песочнице: к службе xFloat и её ssh-agent из неё не достучаться (SSH_AUTH_SOCK убран) — на серверы ходи через xfloat_ssh.".into()
+        "Локальная команда (sh -c) с секретами записей в переменных окружения: secrets = {DB_PASS: «Запись» или «Запись#id-входа»}. Идёт в песочнице; значения в выводе вычищаются. На серверы — обычным ssh в терминале.".into()
     }
 }
 
@@ -3408,6 +4056,18 @@ mod tests {
         assert!(a.iter().any(|x| x == "ControlPersist=900"));
         assert_eq!(a.last().map(String::as_str), Some("root@h"), "команды нет — только вход");
         assert!(a.contains(&"-M".to_string()) && a.contains(&"-N".to_string()) && a.contains(&"-f".to_string()));
+        assert_eq!(m.get_program().to_string_lossy(), "ssh");
+        assert!(!a.iter().any(|x| x.contains("trap")), "вход ключом — ssh как есть");
+        // Вход паролем: ssh под sshpass запускается с выключенным HUP,
+        // иначе фоновое соединение гибнет, когда sshpass закрывает терминал.
+        let mut p = Command::new("/usr/local/bin/sshpass");
+        p.args(["-e", "ssh", "-o", "PubkeyAuthentication=no", "-p", "22", "srv@h", "true"]);
+        let m = super::master_from(&p, std::path::Path::new("/cm/ab12/xf-srv-h"), 900).unwrap();
+        let a: Vec<String> = m.get_args().map(|x| x.to_string_lossy().into_owned()).collect();
+        assert_eq!(m.get_program().to_string_lossy(), "/usr/local/bin/sshpass");
+        assert_eq!(&a[..6], ["-e", "/bin/sh", "-c", "trap '' HUP; exec ssh \"$@\"", "xfloat-master", "-o"]);
+        assert_eq!(a.iter().filter(|x| *x == "ssh").count(), 0, "ssh зовёт оболочка, один раз");
+        assert_eq!(a.last().map(String::as_str), Some("srv@h"));
         let b = super::alias_block("xf-root-h", "root", "h", 2222, std::path::Path::new("/cm/ab12/xf-root-h"));
         assert!(b.contains("ControlMaster no") && b.contains("ProxyCommand /usr/bin/false"));
     }
@@ -3431,6 +4091,15 @@ Host key verification failed.";
     }
 
     use super::*;
+
+    #[test]
+    fn pryzhok_pri_vhode_parolem_svoim_soedineniem() {
+        assert_eq!(own_hop("ProxyJump=ops@10.0.0.5:2222").as_deref(),
+            Some("ProxyCommand=ssh -o ControlMaster=no -o ControlPath=none -p 2222 -l ops -W '[%h]:%p' 10.0.0.5"));
+        assert_eq!(own_hop("ProxyCommand=ssh -p 22 -W '[%h]:%p' a@h").as_deref(),
+            Some("ProxyCommand=ssh -o ControlMaster=no -o ControlPath=none -p 22 -W '[%h]:%p' a@h"));
+        assert_eq!(own_hop("ControlMaster=yes"), None);
+    }
 
     #[test]
     fn powershell_encoded_command() {
@@ -3488,7 +4157,9 @@ Host key verification failed.";
         assert_eq!(r["error"]["code"], -32601);
         let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 48);
+        assert_eq!(tools.len(), 47);
+        assert!(!tools.iter().any(|t| t["name"] == "xfloat_connect"));
+        assert!(!include_str!("mcp_guide.md").contains("xfloat_connect"));
         // Google: пять инструментов с op, у каждого — account и список op.
         for (n, ops) in [("xfloat_gmail", 11), ("xfloat_drive", 10), ("xfloat_docs", 4), ("xfloat_sheets", 4), ("xfloat_calendar", 3)] {
             let t = tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("нет {n}"));
@@ -3627,29 +4298,249 @@ Host key verification failed.";
 
     #[test]
     fn spravka_s_pervym_otvetom() {
-        let shown = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::AtomicU32;
+        let text = |v: &Value, i: usize| v["content"][i]["text"].as_str().unwrap_or("").to_string();
+        // Первый ответ подключения несёт памятку — не всю справку.
+        let shown = AtomicU32::new(0);
         let mut first = fail("x".into());
-        with_guide("xfloat_status", &mut first, &shown);
-        assert!(first["content"][0]["text"].as_str().unwrap().contains("Оформление"));
+        with_guide("xfloat_status", &json!({}), &mut first, &shown);
+        let memo = text(&first, 0);
+        assert!(memo.contains("## Главное") && memo.contains("## Темы справки"), "{memo}");
+        assert!(!memo.contains("Оформление") && !memo.contains("xfloat_mail_folders"), "разделы тем — не в памятке");
+        assert!(memo.chars().count() < 5000, "памятка короткая: {}", memo.chars().count());
+        if !cfg!(windows) {
+            assert!(!memo.contains("PowerShell"));
+        }
         assert_eq!(first["content"][1]["text"], "x");
         let mut second = fail("y".into());
-        with_guide("xfloat_status", &mut second, &shown);
+        with_guide("xfloat_status", &json!({}), &mut second, &shown);
         assert_eq!(second["content"].as_array().unwrap().len(), 1);
-        // Сам вызов справки тоже считается показом.
-        let fresh = std::sync::atomic::AtomicBool::new(false);
+        // Раздел темы — с первым ответом её инструмента, один раз.
+        let mut add = ok("план".into());
+        with_guide("xfloat_add", &json!({}), &mut add, &shown);
+        assert!(text(&add, 0).contains("Оформление") && !text(&add, 0).contains("## Главное"), "{}", text(&add, 0));
+        assert_eq!(add["content"][1]["text"], "план");
+        let mut edit = ok("e".into());
+        with_guide("xfloat_edit", &json!({}), &mut edit, &shown);
+        assert_eq!(edit["content"].as_array().unwrap().len(), 1, "та же тема второй раз не приходит");
+        let mut mail = ok("m".into());
+        with_guide("xfloat_mail_search", &json!({}), &mut mail, &shown);
+        assert!(text(&mail, 0).contains("xfloat_mail_folders") && !text(&mail, 0).contains("Оформление"));
+        let mut tg = ok("t".into());
+        with_guide("xfloat_tg_read", &json!({}), &mut tg, &shown);
+        assert_eq!(tg["content"].as_array().unwrap().len(), 1, "Telegram и почта — одна тема");
+        // Первым вызван инструмент темы — памятка и раздел вместе.
+        let cold = AtomicU32::new(0);
+        let mut ssh = ok("out".into());
+        with_guide("xfloat_ssh", &json!({}), &mut ssh, &cold);
+        assert!(text(&ssh, 0).contains("## Главное") && text(&ssh, 0).contains("чтобы ничего не висело"));
+        assert_eq!(ssh["content"].as_array().unwrap().len(), 2);
+        // Сам вызов справки тоже считается показом памятки.
+        let fresh = AtomicU32::new(0);
         let mut g = ok("guide".into());
-        with_guide("xfloat_guide", &mut g, &fresh);
+        with_guide("xfloat_guide", &json!({}), &mut g, &fresh);
         let mut after = ok("z".into());
-        with_guide("xfloat_search", &mut after, &fresh);
+        with_guide("xfloat_search", &json!({}), &mut after, &fresh);
         assert_eq!(after["content"].as_array().unwrap().len(), 1);
+        // Просил одну тему — памятка ещё впереди, а тема второй раз не нужна.
+        let one = AtomicU32::new(0);
+        with_guide("xfloat_guide", &json!({"topic": "mail"}), &mut ok("m".into()), &one);
+        let mut next = ok("n".into());
+        with_guide("xfloat_mail_search", &json!({}), &mut next, &one);
+        assert!(text(&next, 0).contains("## Главное") && !text(&next, 0).contains("xfloat_mail_folders"));
+    }
+
+    /// Журнал различает три исхода: выполнено, ошибка команды или сервера,
+    /// отказ xFloat. Раньше код выхода 1 у grep писался как отказ xFloat.
+    #[test]
+    fn zhurnal_tri_ishoda() {
+        let args = json!({"record": "Сервер", "command": "grep -c x /var/log/syslog"});
+        // Команда выполнилась и вышла с кодом 1 — ошибка команды.
+        let ran = fail("ssh u@h:22\nкод выхода: 1\n--- stdout ---\n0".into());
+        let log = journal_req("xfloat_ssh", &args, &ran, 2, false).unwrap();
+        assert_eq!(log["ok"], false);
+        assert_eq!(log["res"], "err");
+        assert!(log.get("ev").is_none(), "команда — не правка, событие общее");
+        assert!(log["detail"].as_str().unwrap().contains("код выхода: 1"), "{log}");
+        // Отказал xFloat (нет доступа, запись вне области, «не подтвердил»).
+        let no = fail("вне выданного доступа или нет записи «Сервер»".into());
+        let log = journal_req("xfloat_ssh", &args, &no, 0, true).unwrap();
+        assert_eq!(log["res"], "deny");
+        // Удача — без итога неудачи.
+        let fine = ok("ssh u@h:22\nкод выхода: 0".into());
+        let log = journal_req("xfloat_ssh", &args, &fine, 0, false).unwrap();
+        assert_eq!(log["ok"], true);
+        assert!(log.get("res").is_none() && log.get("ev").is_none());
+        // «Слежение» не запускается вовсе — это отказ, и отметку ставит сама проверка.
+        DENIED.with(|c| c.set(false));
+        assert!(exec::refuse("tail -f /var/log/syslog").is_some());
+        assert!(denied());
+        DENIED.with(|c| c.set(false));
+        assert!(exec::refuse("tail -n 5 /var/log/syslog").is_none());
+        assert!(!denied());
+    }
+
+    #[test]
+    fn oshibka_soedineniya_tolko_svoi_stroki() {
+        let dir = std::env::temp_dir().join(format!("xf-cm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("xf-a-example");
+        let own = master_log(&sock);
+        assert_eq!(own.file_name().unwrap().to_string_lossy(), ".xf-a-example.log");
+        // Чужое соединение того же каталога — с командой другого чата.
+        std::fs::write(dir.join(".xf-b-example.log"),
+            "debug2: mux_master_process_new_session: cmd \"cat /etc/chuzhoe\"\nmultiline chuzhaya stroka\n").unwrap();
+        // Свой журнал: прошлый сеанс (до попытки) и эта попытка.
+        let old = "debug1: old\nstaraya komanda iz proshlogo seansa\n";
+        std::fs::write(&own, old).unwrap();
+        let before = std::fs::metadata(&own).unwrap().len();
+        let mut all = old.to_string();
+        all.push_str("debug1: Offering public key\nsign_and_send_pubkey: signing failed for ED25519 \"k\" from agent: agent refused operation\n\nuser@198.51.100.7: Permission denied (publickey).\n");
+        std::fs::write(&own, &all).unwrap();
+        let t = own_log_tail(&own, before);
+        assert!(t.contains("agent refused operation") && t.contains("Permission denied"), "{t}");
+        assert!(!t.contains("chuzh"), "чужой журнал: {t}");
+        assert!(!t.contains("staraya"), "прошлый сеанс: {t}");
+        assert!(!t.contains("debug"), "{t}");
+        assert_eq!(t.lines().count(), 2, "{t}");
+        // Журнал пересоздан (стал короче) — он весь от этой попытки.
+        std::fs::write(&own, "Connection refused\n").unwrap();
+        assert_eq!(own_log_tail(&own, 10_000), "Connection refused");
+        // Длинный — только хвост.
+        let long: String = (0..400).map(|i| format!("stroka nomer {i} с довеском для длины и ещё немного слов\n")).collect();
+        std::fs::write(&own, &long).unwrap();
+        let t = own_log_tail(&own, 0);
+        assert!(t.lines().count() <= 12 && t.chars().count() <= 1500, "{}", t.chars().count());
+        assert!(t.contains("stroka nomer 399"));
+        // Журнала нет — пусто, без ошибки.
+        assert_eq!(own_log_tail(&dir.join(".net.log"), 0), "");
+        // Отказ ключа в подписи — с понятной причиной.
+        assert!(sign_refused_hint("x: agent refused operation").contains("ввести PIN"));
+        assert_eq!(sign_refused_hint("Permission denied"), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_nazyvaet_yashchiki() {
+        let one = json!({"mailboxes": [{"id": "work", "email": "me@example.com",
+            "whole": true, "roles": "sent «Отправленные», drafts «Черновики»"}]});
+        let t = mailboxes_words(&one);
+        assert!(t.contains("work — me@example.com (sent «Отправленные», drafts «Черновики»)"), "{t}");
+        assert!(t.contains("account можно не указывать"), "{t}");
+        assert!(t.contains("inbox, sent, drafts, trash, junk, archive"), "{t}");
+        let two = json!({"mailboxes": [{"id": "work", "email": "me@example.com", "roles": ""},
+            {"id": "gmail", "email": "owner@example.org", "roles": ""}]});
+        let t = mailboxes_words(&two);
+        assert!(t.contains("work — me@example.com; gmail — owner@example.org"), "{t}");
+        assert!(!t.contains("можно не указывать"), "{t}");
+        // Открыты отдельные папки — роль агенту не поможет, и мы её не обещаем.
+        assert!(!t.contains("назвать ролью"), "{t}");
+        // Почта агенту не открыта — про ящики ни слова.
+        assert_eq!(mailboxes_words(&json!({"mailboxes": []})), "");
+        assert_eq!(mailboxes_words(&json!({})), "");
+        // Ящик в схемах почты больше не обязателен.
+        for tool in tools().as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            if name.starts_with("xfloat_mail_") {
+                let req = tool["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
+                assert!(!req.contains(&json!("account")), "{name}: {req:?}");
+            }
+        }
+    }
+
+    /// Неудача правки ложится под то же событие, что и её удача: у «ключ
+    /// на сервер» раньше удача была «ключ роздан», а неудача — «ИИ
+    /// поработал», и по журналу их было не сложить. Причина — не пустая.
+    #[test]
+    fn neudacha_pravki_pod_svoim_sobytiem() {
+        let args = json!({"record": "Сервер"});
+        let bad = fail("\n\nssh: connect to host 192.0.2.7 port 22: Connection refused".into());
+        let log = journal_req("xfloat_key_deploy", &args, &bad, 12, false).unwrap();
+        assert_eq!(log["ev"], "key_grant");
+        assert_eq!(log["res"], "err");
+        assert!(log["detail"].as_str().unwrap().contains("Connection refused"), "{log}");
+        // Пустой ответ — причина всё равно названа словами.
+        let empty = fail("  \n".into());
+        let log = journal_req("xfloat_pw_change", &args, &empty, 0, false).unwrap();
+        assert_eq!(log["ev"], "rotate");
+        assert!(log["detail"].as_str().unwrap().ends_with("причина не названа"), "{log}");
+        // Проба (dry_run) — не правка: событие общее.
+        let probe = fail("нет записи".into());
+        let log = journal_req("xfloat_delete", &json!({"record": "X", "dry_run": true}), &probe, 0, false).unwrap();
+        assert!(log.get("ev").is_none());
+        // Удачу правки служба пишет сама — второй строки нет.
+        assert!(journal_req("xfloat_key_deploy", &args, &ok("готово".into()), 3, false).is_none());
+        // У каждой правки есть событие, и служба его примет.
+        for t in WRITE_TOOLS {
+            let ev = fail_event(t).unwrap_or_else(|| panic!("у {t} нет события неудачи"));
+            assert!(crate::daemon::AI_FAIL_EVENTS.contains(&ev), "{t} → {ev}");
+        }
+        assert!(fail_event("xfloat_ssh").is_none());
+    }
+
+    /// Описания инструментов клиент кладёт в переписку каждого агента при
+    /// каждом подключении — они обязаны оставаться короткими. Правила и
+    /// подробности живут в справке (mcp_guide.md), а не здесь.
+    #[test]
+    fn opisaniya_instrumentov_korotkie() {
+        let list = tools();
+        let list = list.as_array().unwrap();
+        let mut all = 0usize;
+        for t in list {
+            let name = t["name"].as_str().unwrap();
+            let d = t["description"].as_str().unwrap().chars().count();
+            assert!(d <= 260, "{name}: описание {d} знаков — сократи, подробности в справку");
+            let whole = t.to_string().chars().count();
+            assert!(whole <= 2600, "{name}: описание со схемой {whole} знаков");
+            all += whole;
+        }
+        assert!(all <= 34_500, "все инструменты вместе: {all} знаков");
+        let descs: usize = list.iter().map(|t| t["description"].as_str().unwrap().chars().count()).sum();
+        eprintln!("инструментов {}, вместе {all} знаков, из них описания {descs}", list.len());
+    }
+
+    /// Справка — один файл: памятка и раздел на каждую тему; у каждого
+    /// инструмента с правилами есть своя тема, и в файле нет потерянных.
+    #[test]
+    fn spravka_po_temam() {
+        assert!(guide_core().starts_with("# xFloat для агентов"));
+        assert!(!guide_core().contains("<!--"));
+        for t in TOPICS {
+            let body = guide_topic(t).unwrap_or_else(|| panic!("нет раздела {t}"));
+            assert!(body.starts_with("## ") && body.chars().count() > 200 && !body.contains("<!--"), "{t}: {body}");
+            assert!(guide_core().contains(&format!("`{t}`")), "тема {t} названа в памятке");
+        }
+        assert_eq!(GUIDE.matches("<!-- topic: ").count(), TOPICS.len(), "в файле нет тем мимо списка");
+        let all = guide_all();
+        assert!(!all.contains("<!--") && all.contains("Оформление") && all.contains("## Главное"));
+        for t in tools().as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            if let Some(topic) = topic_of(name) {
+                assert!(TOPICS.contains(&topic), "{name} → {topic}");
+            } else {
+                assert!(matches!(name, "xfloat_guide" | "xfloat_status" | "xfloat_request_access" | "xfloat_search" | "xfloat_journal"),
+                    "у {name} нет темы справки");
+            }
+        }
+        // Вызов по теме: раздел; неизвестная тема — список тем.
+        assert!(text_of(&guide(&json!({"topic": "mail"}))).contains("xfloat_mail_folders"));
+        assert!(text_of(&guide(&json!({}))).contains("## Темы справки"));
+        let bad = guide(&json!({"topic": "нет"}));
+        assert!(bad["isError"] == json!(true) && text_of(&bad).contains("servers"));
     }
 
     #[test]
     fn spravka_instrumentom_i_resursom() {
-        let r = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        // Без темы — памятка; всё целиком — topic=all и ресурс.
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {"name": "xfloat_guide", "arguments": {}}})).unwrap();
+        let memo = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(memo.contains("dry_run") && memo.contains("## Темы справки") && !memo.contains("Оформление"));
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "xfloat_guide", "arguments": {"topic": "all"}}})).unwrap();
         let text = r["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("Оформление") && text.contains("dry_run"));
+        assert!(text.contains("Оформление") && text.contains("dry_run") && text.starts_with(memo));
         let r = handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "resources/read",
             "params": {"uri": "xfloat://guide"}})).unwrap();
         assert_eq!(r["result"]["contents"][0]["text"].as_str().unwrap(), text);
@@ -3756,6 +4647,115 @@ Host key verification failed.";
         let (name, b64) = super::read_local(&tmp.to_string_lossy()).unwrap();
         assert!(name.starts_with("xf-g-") && b64 == "aGk=");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn fayly_telegram_v_papku_agenta() {
+        let dir = std::env::temp_dir().join(format!("xf-tgf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = json!({"ok": true, "chat": {"id": 1}, "messages": [], "files": [{"name": "../a.txt", "data_b64": "aGVsbG8="}],
+            "files_skipped": ["b.zip — больше"]});
+        let t = super::tg_text(r.clone(), Some(&dir));
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"hello");
+        assert!(t.contains("Сохранено: ") && t.contains("Не отдано: b.zip") && !t.contains("aGVsbG8"), "{t}");
+        // Отправка: `files` — счёт, его не трогаем.
+        assert!(super::tg_text(json!({"ok": true, "files": 2}), None).contains("\"files\": 2"));
+        assert!(super::save_dir_of(&json!({"save_dir": dir.join("a.txt").to_string_lossy()})).is_err(), "не папка");
+        assert!(super::save_dir_of(&json!({"save_dir": "docs"})).is_err(), "относительный путь");
+        assert_eq!(super::save_dir_of(&json!({"save_dir": " "})).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vlozhenie_iz_pisma_tolko_v_svoyu_papku() {
+        use super::{free_path, safe_file_name, save_files};
+        assert_eq!(safe_file_name("отчёт.pdf", 1), "отчёт.pdf");
+        assert_eq!(safe_file_name("../../.ssh/authorized_keys", 1), "authorized_keys");
+        assert_eq!(safe_file_name("C:\\Users\\u\\evil.exe", 1), "evil.exe");
+        assert_eq!(safe_file_name(".zshrc", 1), "zshrc", "скрытым файл не станет");
+        assert_eq!(safe_file_name("..", 3), "вложение-3");
+        assert_eq!(safe_file_name("", 2), "вложение-2");
+        assert_eq!(safe_file_name("a\nb:c?.txt", 1), "a_b_c_.txt");
+        let long = format!("{}.xlsx", "я".repeat(200));
+        let cut = safe_file_name(&long, 1);
+        assert!(cut.len() <= 180 && cut.ends_with(".xlsx"), "{}", cut.len());
+
+        let dir = std::env::temp_dir().join(format!("xf-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("отчёт.pdf"), "старый").unwrap();
+        assert_eq!(free_path(&dir, "отчёт.pdf"), dir.join("отчёт (2).pdf"));
+        assert_eq!(free_path(&dir, "новый.txt"), dir.join("новый.txt"));
+        let r = json!({"files": [
+            {"name": "отчёт.pdf", "data_b64": "JVBERi0xLjcgZmFrZQ=="},
+            {"name": "../../../вылез.txt", "data_b64": "aGk="},
+            {"name": "битый.bin", "data_b64": "***"},
+        ], "files_skipped": ["большой.zip — не влезло"]});
+        let lines = save_files(&dir, &r);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].starts_with("Сохранено: ") && lines[0].contains("отчёт (2).pdf"), "{lines:?}");
+        assert!(lines[2].starts_with("Не сохранено: битый.bin"));
+        assert!(lines[3].starts_with("Не отдано: большой.zip"));
+        assert_eq!(std::fs::read(dir.join("отчёт.pdf")).unwrap(), "старый".as_bytes(), "чужой файл цел");
+        assert_eq!(std::fs::read(dir.join("отчёт (2).pdf")).unwrap(), b"%PDF-1.7 fake");
+        assert_eq!(std::fs::read(dir.join("вылез.txt")).unwrap(), b"hi");
+        assert!(!dir.parent().unwrap().join("вылез.txt").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("вылез.txt")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(super::thread_words(&json!({"threaded": true})), " Ответ — в цепочке исходного письма.");
+        assert!(super::thread_words(&json!({"threaded": false})).contains("не лёг"));
+        assert_eq!(super::thread_words(&json!({})), "");
+    }
+
+    /// Вложения письма: список и одиночный путь вместе, размеры — до
+    /// чтения, закрытые папки и относительные пути — отказ.
+    #[test]
+    fn vlozheniya_pisma_chitayutsya_spiskom() {
+        let dir = std::env::temp_dir().join(format!("xf-att-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().to_string();
+        std::fs::write(dir.join("a.pdf"), "hi").unwrap();
+        std::fs::write(dir.join("b.csv"), "a;b").unwrap();
+        assert_eq!(super::attach_files(&json!({})).unwrap(), None);
+        assert_eq!(super::attach_files(&json!({"attach_paths": [], "attach_path": " "})).unwrap(), None);
+        let v = super::attach_files(&json!({"attach_paths": [p("a.pdf"), p("b.csv")]})).unwrap().unwrap();
+        assert_eq!(v, json!([{"name": "a.pdf", "data_b64": "aGk="}, {"name": "b.csv", "data_b64": "YTti"}]));
+        // Строкой вместо списка и прежним attach_path — тоже файл.
+        assert_eq!(super::attach_files(&json!({"attach_paths": p("a.pdf")})).unwrap().unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(super::attach_files(&json!({"attach_paths": [p("a.pdf")], "attach_path": p("b.csv")})).unwrap().unwrap()
+            .as_array().unwrap().len(), 2);
+        assert!(super::attach_files(&json!({"attach_paths": [p("нет.txt")]})).is_err());
+        assert!(super::attach_files(&json!({"attach_paths": ["a.pdf"]})).is_err(), "относительный путь");
+        assert!(super::attach_files(&json!({"attach_paths": [dir.to_string_lossy()]})).unwrap_err().contains("не файл"));
+        assert!(super::attach_files(&json!({"attach_paths": [7]})).is_err());
+        let many: Vec<String> = (0..crate::mail::MAX_FILES + 1).map(|_| p("a.pdf")).collect();
+        assert!(super::attach_files(&json!({"attach_paths": many})).is_err());
+        let ssh = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".ssh");
+        if ssh.join("config").is_file() {
+            assert!(super::attach_files(&json!({"attach_paths": [ssh.join("config").to_string_lossy()]})).unwrap_err().contains("закрытая"));
+        }
+        // Вместе больше 25 МБ — отказ по размерам, файлы в память не берём.
+        for n in ["big1.bin", "big2.bin"] {
+            std::fs::File::create(dir.join(n)).unwrap().set_len(13 * 1024 * 1024).unwrap();
+        }
+        assert!(super::attach_files(&json!({"attach_paths": [p("big1.bin"), p("big2.bin")]})).unwrap_err().contains("25"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Схемы: html и attach_paths есть у черновика, отправки и Gmail; text не обязателен.
+        let tools = super::tools();
+        for name in ["xfloat_mail_draft", "xfloat_mail_send", "xfloat_gmail"] {
+            let t = tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("нет {name}"));
+            let props = &t["inputSchema"]["properties"];
+            assert!(props["html"].is_object() && props["attach_paths"]["type"] == "array", "{name}");
+            // У письма-ответа тема и адресат берутся от исходного — обязательных полей в схеме нет,
+            // пустую тему ловит служба.
+            assert!(t["inputSchema"]["required"].as_array().is_none_or(|r| !r.contains(&json!("text"))), "{name}");
+        }
     }
 
     #[test]

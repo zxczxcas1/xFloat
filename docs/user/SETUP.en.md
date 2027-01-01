@@ -186,7 +186,7 @@ After the wizard the key holds an empty Vault, and you are in.
 
 ## 3. Recovery code — 24 words on paper
 
-**"Keys" → "Recovery code" → "Create a code"** (or the item in
+**"Keys" → "Recovery code on paper"** (or the item in
 "Settings" → "Readiness").
 
 The words are shown once. Write them on paper; the app asks you to type
@@ -202,14 +202,14 @@ Do not keep it next to the key.
 
 ## 4. Backup key (recommended)
 
-A second YubiKey or Rutoken. **"Keys" → "Set up a backup key" → "Add"**.
+A second YubiKey or Rutoken. **"Keys" → "Set up a backup key"**.
 
 The wizard erases the second key, gives it **its own** PIN/PUK/management
 key (not the same as on the main key) and puts the same Vault on it — in
 full (mirror) or only access to it.
 
 The backup key falls behind while it is not inserted: the window shows
-this, and "Update the backup" brings in the latest changes.
+this, and "Update" brings in the latest changes.
 
 ---
 
@@ -438,7 +438,7 @@ this channel absent.
 
 ## 11. Computer login with the key (optional)
 
-* macOS: "Keys" → "Set up sign-in" (`agent os-cert`), then the profile.
+* macOS: "Keys" → "macOS login with the key only" (`agent os-cert`), then the profile.
   Order and rollback — [runbook-smartcard-only.en.md](runbook-smartcard-only.en.md).
 * Linux: the `os-login-linux` playbook. Run it **with a second terminal
   open as root** — it changes system authentication, and it is easy to

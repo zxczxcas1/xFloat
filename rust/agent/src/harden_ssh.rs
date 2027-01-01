@@ -276,6 +276,24 @@ impl Report {
     }
 }
 
+/// Команда шага 1: наш ключ и строка пропуска (pass.rs) — «принимать
+/// пропуска, подписанные этим ключом». Обе — идемпотентно. Строка
+/// пропуска содержит тот же ключ, поэтому «ключ уже есть» проверяем по
+/// строкам БЕЗ `cert-authority`: иначе на сервере, где лежит только
+/// пропуск, сам ключ не был бы дописан.
+pub(crate) fn install_script(key: &str, principal: &str) -> String {
+    let ca = crate::pass::ca_line(key, principal);
+    format!(
+        // chmod — без права на провал: у Proxmox authorized_keys ссылка
+        // в /etc/pve (pmxcfs), где chmod запрещён, а запись разрешена.
+        "install -d -m 700 ~/.ssh && touch ~/.ssh/authorized_keys && \
+         {{ chmod 600 ~/.ssh/authorized_keys 2>/dev/null; true; }} && \
+         {{ [ ! -s ~/.ssh/authorized_keys ] || [ -z \"$(tail -c1 ~/.ssh/authorized_keys)\" ] || echo >> ~/.ssh/authorized_keys; }} && \
+         {{ grep -F '{key}' ~/.ssh/authorized_keys | grep -qv '^cert-authority' || echo '{key}' >> ~/.ssh/authorized_keys; }} && \
+         {{ grep -qF '{ca}' ~/.ssh/authorized_keys || echo '{ca}' >> ~/.ssh/authorized_keys; }}"
+    )
+}
+
 /// Шаги 1–2 укрепления: положить наш ключ и ДОКАЗАТЬ вход по нему новой
 /// сессией. Общие для «развернуть ключ» и «укрепить» — порядок один и тот
 /// же, а закрытие пароля идёт только ПОСЛЕ успешной проверки (шаг 2), и
@@ -291,15 +309,9 @@ fn install_and_verify(
     if key.split_whitespace().count() < 2 {
         bail!("{}", t2("публичный ключ выглядит неправильно", "the public key looks wrong"));
     }
-    let add = format!(
-        // chmod — без права на провал: у Proxmox authorized_keys ссылка
-        // в /etc/pve (pmxcfs), где chmod запрещён, а запись разрешена.
-        "install -d -m 700 ~/.ssh && touch ~/.ssh/authorized_keys && \
-         {{ chmod 600 ~/.ssh/authorized_keys 2>/dev/null; true; }} && \
-         {{ grep -qF '{key}' ~/.ssh/authorized_keys || echo '{key}' >> ~/.ssh/authorized_keys; }}"
-    );
+    let add = install_script(key, &crate::pass::principal(&t.user, &t.host, t.port));
     run_with_password(t, password, &add).context(t2("шаг 1: запись ключа", "step 1: writing the key"))?;
-    r.ok("ключ дописан в authorized_keys");
+    r.ok("ключ и строка пропуска агентам дописаны в authorized_keys");
 
     // Шаг 2: проверить вход ПО КЛЮЧУ новой сессией. Без этого — ни шагу дальше.
     let who = run_with_key(t, "id -un").context(t2("шаг 2: проверка входа по ключу", "step 2: checking the key login"))?;
@@ -315,7 +327,19 @@ fn install_and_verify(
 /// безопасная и обратимая операция; закрытие пароля — уже `harden`.
 pub fn deploy_key(t: &Target, password: &str, pubkey: &str) -> Result<Report> {
     let mut r = Report::default();
-    install_and_verify(t, password, pubkey, &mut r)?;
+    if let Err(e) = install_and_verify(t, password, pubkey, &mut r) {
+        // Пароль записи не подошёл или его нет, а ключ на сервере уже
+        // стоит: входим ключом и дописываем недостающее (строку пропуска).
+        // Ключ не входит тоже — отдаём первую ошибку: она про суть.
+        let add = install_script(pubkey.trim(), &crate::pass::principal(&t.user, &t.host, t.port));
+        if run_with_key(t, &add).is_err() {
+            return Err(e);
+        }
+        let mut r = Report::default();
+        r.ok("ключ на сервере уже стоял — вошли им, строка пропуска агентам на месте");
+        r.steps.push(crate::f2!("• вход по паролю записи не прошёл: {e:#}", "• the record's password login failed: {e:#}"));
+        return Ok(r);
+    }
     r.ok("пароль оставлен как запасной вход");
     Ok(r)
 }
@@ -481,6 +505,39 @@ pub fn preview(t: &Target, password: &str) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::denied_methods;
+
+    /// Ключ и строка пропуска ставятся одной командой, каждая — один раз.
+    /// Проверяем настоящим шеллом на временной папке.
+    #[cfg(unix)]
+    #[test]
+    fn klyuch_i_propusk_stavyatsya_po_odnomu_razu() {
+        let home = std::env::temp_dir().join(format!("xf-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let key = "ssh-rsa AAAAB3NzaC1yc2E xfloat test";
+        let script = super::install_script(key, "xf-0a1b");
+        let run = || {
+            let st = std::process::Command::new("sh").arg("-c").arg(&script).env("HOME", &home).status().unwrap();
+            assert!(st.success());
+            std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap()
+        };
+        let ca = format!("cert-authority,principals=\"xf-0a1b\" {key}");
+        let want = format!("{key}\n{ca}\n");
+        assert_eq!(run(), want);
+        assert_eq!(run(), want, "повтор ничего не дублирует");
+        // Ключ уже лежал — дописывается только пропуск.
+        std::fs::write(home.join(".ssh/authorized_keys"), format!("ssh-ed25519 AAAA other\n{key}\n")).unwrap();
+        assert_eq!(run(), format!("ssh-ed25519 AAAA other\n{key}\n{ca}\n"));
+        // Лежал только пропуск — ключ дописывается.
+        std::fs::write(home.join(".ssh/authorized_keys"), format!("{ca}\n")).unwrap();
+        assert_eq!(run(), format!("{ca}\n{key}\n"));
+        // Строка пропуска на другой вход (другой адрес той же машины) —
+        // своя добавляется рядом.
+        let other = format!("cert-authority,principals=\"xf-ffff\" {key}");
+        std::fs::write(home.join(".ssh/authorized_keys"), format!("{key}\n{other}\n")).unwrap();
+        assert_eq!(run(), format!("{key}\n{other}\n{ca}\n"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn methods_parse() {

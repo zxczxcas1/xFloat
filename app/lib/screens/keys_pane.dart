@@ -1,4 +1,5 @@
-// Ключи: карточка вставленного устройства — только настоящие данные.
+// Ключи: подключённые ключи строками и одно «что можно сделать» под ними.
+// Только настоящие данные.
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -22,6 +23,29 @@ import 'servers_pane.dart' show syncServersFromRecords;
 import 'sync_wizard.dart';
 import 'work_pane.dart';
 
+/// Что сейчас в портах и что служба помнит о резервах — одним ответом.
+/// `ok` — служба ответила: без этого «резервов нет» было бы догадкой.
+typedef _Ports = ({
+  bool ok,
+  List<CardInPort> cards,
+  List<String> others,
+  List<BackupFreshness> known,
+});
+
+/// Действие над одним ключом. Главное встаёт кнопкой в строку ключа,
+/// остальные — под «подробнее».
+class _Do {
+  final String label;
+  /// Короткая подпись для строки ключа: «Обновить» вместо «Обновить
+  /// резервный ключ» — про какой ключ речь, там видно и так.
+  final String? short;
+  final String? icon;
+  final bool solid, danger;
+  final VoidCallback onTap;
+  const _Do(this.label, this.onTap,
+      {this.short, this.icon, this.solid = false, this.danger = false});
+}
+
 class KeysPane extends StatelessWidget {
   final AppModel model;
   final AppSettings settings;
@@ -29,311 +53,257 @@ class KeysPane extends StatelessWidget {
   const KeysPane(
       {super.key, required this.model, required this.settings, required this.compact});
 
-  /// Карточка «значок · текст · действия».
-  ///
-  /// В узком виде действия уезжают на свою строку. В одной строке кнопки
-  /// с длинными подписями съедали всю ширину, и заголовок сжимался в
-  /// колонку по букве — на «Синхронизации через ваш git» это выглядело
-  /// так, что читать было нечего.
-  Widget _card(Tk t, String icon, Widget text, List<Widget> actions,
-      {bool warn = false, Color? tint}) {
-    final head = Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Padding(
-        padding: const EdgeInsets.only(top: 1),
-        child: Ic(icon, 17, warn ? t.warn : (tint ?? t.ink3)),
-      ),
-      const SizedBox(width: 10),
-      Expanded(child: text),
-    ]);
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: warn ? t.warn.withValues(alpha: .1) : null,
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(
-            color: warn ? t.warn.withValues(alpha: .45) : t.lineSoft),
-      ),
-      child: compact
-          ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              head,
-              if (actions.isNotEmpty) ...[
-                const SizedBox(height: 11),
-                Wrap(spacing: 7, runSpacing: 7, children: actions),
-              ],
-            ])
-          : Row(children: [
-              Expanded(child: head),
-              for (final a in actions) ...[const SizedBox(width: 7), a],
-            ]),
-    );
+  double _needs(int keys) {
+    final acts = (Platform.isMacOS ? 6 : 5) + 1;
+    return (132 + keys * 56 + acts * 52) * (uiScale < 1 ? 1 : uiScale);
   }
 
-  /// Заголовок карточки и пояснение под ним.
-  Widget _cardText(Tk t, String title, [String? sub]) =>
-      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(title, style: ui(t, 12.5, weight: 600)),
-        if (sub != null) ...[
-          const SizedBox(height: 2),
-          Text(sub, style: ui(t, 11.5, color: t.ink3)),
-        ],
-      ]);
+  Future<_Ports> _ports() async => (
+        ok: (await model.backupTargets())['ok'] == true,
+        cards: await model.cardsInPorts(),
+        others: await model.otherReaders(),
+        known: await model.backupFreshness(),
+      );
+
+  Widget _box(Tk t, List<Widget> rows) => Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: t.surf2.withValues(alpha: .7),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: t.line),
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          for (final (i, r) in rows.indexed) ...[
+            if (i > 0) Container(height: 1, color: t.lineSoft),
+            r,
+          ],
+        ]),
+      );
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).extension<Tk>()!;
     final st = model.status;
-    return ListView(
-      padding: EdgeInsets.fromLTRB(compact ? 13 : 18, 18, compact ? 13 : 18, 26),
-      children: [
-        Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
-          Text(tr('tab_keys'), style: ui(t, compact ? 15 : 18, weight: 600)),
-          if (!compact) ...[
-            const SizedBox(width: 11),
-            Flexible(
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 2),
-                  child: Text(tr('keys_sub'), style: ui(t, 12.5, color: t.ink3),
-                      overflow: TextOverflow.ellipsis),
-                ),
-              ),
-          ],
-        ]),
-        const SizedBox(height: 14),
-
-        // Карточка на КАЖДЫЙ токен в порту, а не одна на «рабочий».
-        // Раздел называется «Ключи» и обязан показывать ключи: второй
-        // YubiKey раньше был виден строчкой «резерв сведён», а Рутокены
-        // не были видны вовсе — человек считал железки в портах и в
-        // программе и получал разные числа.
-        FutureBuilder<List<CardInPort>>(
-          future: model.cardsInPorts(),
-          builder: (context, snap) {
-            final cards = snap.data;
-            if (cards == null) {
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 11),
-                child: Text(tr('tok_reading'), style: ui(t, 12.5, color: t.ink3)),
-              );
-            }
-            // Порядок — не тот, в котором PC/SC перечислил считыватели:
-            // сперва ключ, которым работаем, потом несущие Vault,
-            // потом пустые. Человек ищет глазами свой, а не первый
-            // попавшийся.
-            final sorted = [...cards]..sort((a, b) {
-              int rank(CardInPort c) =>
-                  c.current ? 0 : (c.hasVault ? 1 : 2);
-              final d = rank(a) - rank(b);
-              return d != 0 ? d : a.serial.compareTo(b.serial);
-            });
-            return Column(children: [
-              for (final c in sorted) ...[
-                _token(context, t, c),
-                const SizedBox(height: 11),
-              ],
-            ]);
-          },
-        ),
-        // Железки, с которыми мы работать НЕ умеем. Рутокены сюда
-        // больше не попадают — они полноценные устройства и стоят выше,
-        // в общем списке. Остаётся честная строка про чужой считыватель:
-        // человек видит железку в порту, и молчать о ней нельзя.
-        FutureBuilder<List<String>>(
-          future: model.otherReaders(),
-          builder: (context, s2) {
-            final names = s2.data ?? const <String>[];
-            if (names.isEmpty) return const SizedBox.shrink();
-            return Column(children: [
-              for (final name in names) ...[
-                InfoCard(
-                  icon: 'db', compact: compact,
-                  title: tr('tok_other'),
-                  sub: tr('tok_other_nolib'),
-                  body: KvRow(tr('tok_seen_as'), name),
-                ),
-                const SizedBox(height: 11),
-              ],
-            ]);
-          },
-        ),
-
-        // Дальше — сценарии в порядке убывания частоты: то, что делают
-        // каждый день, вверху; то, чего не случится никогда, — в самом
-        // низу. Все карточки одного вида: значок, название, строка
-        // пояснения, действия. Сплошной кнопкой помечено только то, что
-        // ждёт действия ПРЯМО СЕЙЧАС, — иначе выделено всё и не выделено
-        // ничего.
-
-        // Свежесть резервов. Показываем и когда ключа нет в порту — иначе
-        // предупреждение бесполезно: резерв обычно лежит не в машине.
-        // Свежесть резервов, которых НЕТ в порту. У воткнутого ключа та
-        // же строка стоит внутри его карточки — вторая карточка о том же
-        // была бы дублем. Смысл этого блока ровно обратный: сказать про
-        // резерв, который лежит в сейфе и отстал.
-        FutureBuilder<List<BackupFreshness>>(
-          future: () async {
-            final known = await model.backupFreshness();
-            final here = (await model.cardsInPorts()).map((c) => c.serial).toSet();
-            return known.where((b) => !here.contains(b.serial)).toList();
-          }(),
-          builder: (context, snap) {
-            final all = snap.data ?? const <BackupFreshness>[];
-            if (all.isEmpty) return const SizedBox.shrink();
-            return Column(children: [
-              for (final b in all)
-                Padding(
-                  padding: const EdgeInsets.only(top: 11),
-                  child: _card(
-                    t,
-                    b.stale ? 'diff' : 'shield',
-                    _cardText(t, '${tr('bk_title')} ${b.serial}',
-                        b.stale
-                            ? tr('fr_stale')
-                            : (b.synced == 0
-                                ? tr('fr_never')
-                                : '${tr('fr_fresh')} · ${_when(b.synced)}')),
-                    const [],
-                    warn: b.stale,
-                    tint: t.ok,
+    return LayoutBuilder(builder: (context, box) {
+      // Ключи, чужие считыватели и память о резервах — один ответ службы
+      // (backupTargets), поэтому и ждём их одним разом.
+      return FutureBuilder<_Ports>(
+        future: _ports(),
+        builder: (context, snap) {
+          final ports = snap.data;
+          final keys = _keyRows(context, t, ports);
+          final tight = box.maxHeight < _needs(keys.length);
+          return ListView(
+            padding: EdgeInsets.fromLTRB(
+                compact ? 13 : 18, tight ? 12 : 18, compact ? 13 : 18, tight ? 10 : 16),
+            children: [
+              if (compact) ...[
+                Text(tr('tab_keys'), style: ui(t, 15, weight: 600)),
+                if (!tight) ...[
+                  const SizedBox(height: 2),
+                  Text(tr('keys_sub'), style: ui(t, 11.5, color: t.ink3)),
+                ],
+              ] else
+                Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  Text(tr('tab_keys'), style: ui(t, 18, weight: 600)),
+                  const SizedBox(width: 11),
+                  Flexible(
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: Text(tr('keys_sub'), style: ui(t, 12.5, color: t.ink3),
+                          overflow: TextOverflow.ellipsis),
+                    ),
                   ),
+                ]),
+              SizedBox(height: tight ? 9 : 12),
+              if (keys.isNotEmpty) _box(t, keys),
+
+              // Дальше — всё, что можно сделать, одним списком: строка,
+              // а не карточка с кнопкой. Сверху то, что нужно каждому
+              // (резервный ключ, резервный код), ниже редкое.
+              Padding(
+                padding: EdgeInsets.fromLTRB(2, keys.isEmpty ? 0 : (tight ? 10 : 13), 2, 5),
+                child: Text(tr('kl_acts').toUpperCase(), style: lbl(t)),
+              ),
+              _box(t, [
+                // Резервов нет — это и есть следующий шаг, и строка так и
+                // говорит. Пока служба не ответила (или не смогла), не
+                // говорим ничего: «нет» было бы догадкой.
+                _ActRow(
+                  key: const ValueKey('act-backup'),
+                  title: ports != null && ports.known.isNotEmpty
+                      ? tr('kl_bk_more')
+                      : tr('second_key'),
+                  sub: tr('second_key_s'),
+                  note: ports != null && ports.ok && ports.known.isEmpty
+                      ? tr('kl_bk_none')
+                      : null,
+                  noteColor: t.warn,
+                  tight: tight,
+                  onTap: () => openBackupWizard(context, model),
                 ),
-            ]);
-          },
-        ),
-        // Завести резерв. Сплошной кнопка становится, только когда
-        // резерва ещё нет: тогда это и правда следующий шаг.
-        const SizedBox(height: 11),
-        FutureBuilder<List<BackupFreshness>>(
-          future: model.backupFreshness(),
-          builder: (context, snap) {
-            final none = (snap.data ?? const <BackupFreshness>[]).isEmpty;
-            return _card(t, 'plus',
-                _cardText(t, tr('second_key'), tr('second_key_s')), [
-              Btn(tr('bk_add'), solid: none,
-                  onTap: () => openBackupWizard(context, model)),
-            ]);
-          },
-        ),
-        // Переезд на железку другой породы: ходил с Рутокенами, купил
-        // YubiKey — или наоборот. Своей механики у мастера нет, он ведёт
-        // по трём существующим шагам; ценность в том, что человек не
-        // обязан знать, что переезд собран из трёх кнопок в трёх местах.
-        const SizedBox(height: 11),
-        _card(t, 'diff', _cardText(t, tr('mig_t'), tr('mig_card_s')), [
-          Btn(tr('mig_go'), onTap: () => openMigrateWizard(context, model)),
-        ]),
-        // Выдача НОВОГО ключа — отдельно от резервного: там мы копируем
-        // Vault на второй ключ, здесь готовим ключ с нуля, стерев его.
-        const SizedBox(height: 11),
-        _card(t, 'key', _cardText(t, tr('enr_card'), tr('enr_card_s')), [
-          Btn(tr('enr_go'), onTap: () => openEnrollWizard(context, model)),
-        ]),
-        // Слияние двух ключей: у каждого свой Vault, если правили на
-        // разных машинах. Не перезатирает — доливает недостающее в обе
-        // стороны, спорное отдаёт в резолвер.
-        const SizedBox(height: 11),
-        _card(t, 'diff', _cardText(t, tr('sk_card'), tr('sk_card_s')), [
-          Btn(tr('sk_run'), onTap: () async {
-            // Мастер вернёт true, если после слияния остались конфликты
-            // и человек захотел разобрать их сразу. Разбор живёт в
-            // «Рабочем месте» — там же, где и сам обмен состоянием.
-            final toResolve = await openSyncWizard(context, model);
-            if (toResolve == true && context.mounted) {
-              await resolveConflicts(context, model);
-            }
-          }),
-        ]),
-        // Резервный код: заводят один раз, потом только проверяют.
-        const SizedBox(height: 11),
-        _card(
-          t,
-          st.recovery ? 'shield' : 'doc',
-          _cardText(t, tr('rec_t'), st.recovery ? tr('rec_on') : tr('rec_off')),
-          [
-            if (!st.recovery)
-              Btn(tr('rec_setup'), solid: true,
-                  onTap: () => openRecoveryWizard(context, model))
-            else
-              // Код заведён — дать проверить его, ничего не меняя:
-              // непроверенный код восстановлением не считается.
-              Btn(tr('rec_check'), onTap: () => _checkPhrase(context, t)),
-          ],
-          warn: !st.recovery,
-          tint: t.ok,
-        ),
-        // Passkey на ключе: сводка FIDO2-части (без PIN). Полный
-        // инвентарь — CLI, GUI-список появится после настройки PIN FIDO2.
-        const SizedBox(height: 11),
-        FutureBuilder<Map<String, dynamic>>(
-          future: model.passkeysInfo(),
-          builder: (context, snap) {
-            final d = snap.data;
-            final String sub;
-            if (d == null) {
-              // Пока читаем ключ — так и говорим. Мёртвое «…» человек
-              // читает как «сломано»: ни данных, ни кнопки, ни причины.
-              sub = tr('pk_reading');
-            } else if (d['ok'] != true) {
-              sub = errOf(d);
-            } else if (d['rk'] != true) {
-              sub = tr('pk_no_rk');
-            } else if (d['pin_set'] == false) {
-              sub = tr('pk_none_pin');
-            } else {
-              sub = tr('pk_ready');
-            }
-            // Карточка называла состояние («FIDO-устройство не найдено»),
-            // но не говорила, О ЧЁМ она вообще: название «Passkey» ничего
-            // не объясняет тому, кто не читал про WebAuthn. Поэтому
-            // сперва что это, потом состояние.
-            // На Рутокене FIDO2 нет — карточка про касание там врала
-            // (ревизия): честная строка вместо обещания.
-            if (model.status.isToken) {
-              return _card(
-                t,
-                'touch',
-                _cardText(t, tr('pk_t'), tr('pk_rt_none')),
-                const [],
-              );
-            }
-            return _card(
-              t,
-              'touch',
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(tr('pk_t'), style: ui(t, 12.5, weight: 600)),
-                const SizedBox(height: 2),
-                Text(tr('pk_what'), style: ui(t, 11.5, color: t.ink3)),
-                const SizedBox(height: 4),
-                Text(sub, style: ui(t, 11.5, color: t.ink2)),
+                // Резервный код: заводят один раз, потом только проверяют.
+                // Записан — строка открывает проверку: непроверенный код
+                // восстановлением не считается.
+                _ActRow(
+                  key: const ValueKey('act-recovery'),
+                  title: tr('rec_t'),
+                  sub: st.recovery ? tr('kl_rec_chk') : tr('kl_rec_s'),
+                  note: st.recovery ? tr('kl_rec_on') : tr('kl_rec_off'),
+                  noteColor: st.recovery ? t.ok : t.warn,
+                  tight: tight,
+                  onTap: st.recovery
+                      ? () => _checkPhrase(context, t)
+                      : () => openRecoveryWizard(context, model),
+                ),
+                // Слияние двух ключей: у каждого свой Vault, если правили
+                // на разных машинах. Не перезатирает — доливает
+                // недостающее в обе стороны, спорное отдаёт в резолвер.
+                _ActRow(
+                  key: const ValueKey('act-merge'),
+                  title: tr('sk_card'),
+                  sub: tr('sk_card_s'),
+                  tight: tight,
+                  onTap: () async {
+                    // Мастер вернёт true, если после слияния остались
+                    // конфликты и человек захотел разобрать их сразу.
+                    // Разбор живёт в «Рабочем месте» — там же, где и сам
+                    // обмен состоянием.
+                    final toResolve = await openSyncWizard(context, model);
+                    if (toResolve == true && context.mounted) {
+                      await resolveConflicts(context, model);
+                    }
+                  },
+                ),
+                // Переезд на ключ другой породы: ходил с Рутокенами, купил
+                // YubiKey — или наоборот. Своей механики у мастера нет, он
+                // ведёт по трём существующим шагам.
+                _ActRow(
+                  key: const ValueKey('act-move'),
+                  title: tr('kl_move'),
+                  sub: tr('mig_card_s'),
+                  tight: tight,
+                  onTap: () => openMigrateWizard(context, model),
+                ),
+                // Выдача НОВОГО ключа — отдельно от резервного: там мы
+                // копируем Vault на второй ключ, здесь готовим ключ с
+                // нуля, стерев его.
+                _ActRow(
+                  key: const ValueKey('act-enroll'),
+                  title: tr('enr_card'),
+                  sub: tr('enr_card_s'),
+                  tight: tight,
+                  onTap: () => openEnrollWizard(context, model),
+                ),
+                // Вход в ОС только по ключу. macOS — профиль .mobileconfig
+                // (мастер ниже); Linux — плейбук pam_pkcs11 на вкладке
+                // Плейбуки. Включено ли это сейчас, служба не знает —
+                // поэтому справа ничего не пишем.
+                if (Platform.isMacOS)
+                  _ActRow(
+                    key: const ValueKey('act-oslogin'),
+                    title: tr('oc_card'),
+                    sub: tr('oc_card_s'),
+                    tight: tight,
+                    onTap: () => _onlyCardWizard(context, t),
+                  ),
               ]),
-              const [],
-            );
-          },
-        ),
-        // Вход в ОС только по карте. macOS — профиль .mobileconfig
-        // (мастер ниже); Linux — плейбук pam_pkcs11 на вкладке Плейбуки.
-        if (Platform.isMacOS) ...[
-          const SizedBox(height: 11),
-          _card(t, 'lock', _cardText(t, tr('oc_card'), tr('oc_card_s')), [
-            Btn(tr('oc_setup'), onTap: () => _onlyCardWizard(context, t)),
-          ]),
-        ],
-        // Потеря ключа — в самом низу: этого не случается никогда, а
-        // красная кнопка посреди списка читается как приглашение.
-        const SizedBox(height: 11),
-        _card(t, 'lock', _cardText(t, tr('lk_card'), tr('lk_card_s')), [
-          Btn(tr('lk_run'), danger: true,
-              onTap: () => openLostKeyWizard(context, model)),
-        ]),
-      ],
-    );
+              // Потеря ключа — последней и отдельно: этого не случается
+              // никогда, а красная строка посреди списка читается как
+              // приглашение.
+              SizedBox(height: tight ? 8 : 10),
+              _box(t, [
+                _ActRow(
+                  key: const ValueKey('act-lost'),
+                  title: tr('lk_card'),
+                  sub: tr('lk_card_s'),
+                  danger: true,
+                  tight: tight,
+                  onTap: () => openLostKeyWizard(context, model),
+                ),
+              ]),
+            ],
+          );
+        },
+      );
+    });
   }
 
-  /// Карточка одной железки: состояние строками, действия — только над
-  /// ней самой. Секретов здесь нет: чем пользоваться — в «Ресурсах».
+  /// Строки списка ключей: всё, что в портах, затем резервы, которых в
+  /// портах нет, затем считыватели, с которыми мы работать не умеем.
+  List<Widget> _keyRows(BuildContext context, Tk t, _Ports? ports) {
+    if (ports == null) {
+      return [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+          child: Text(tr('tok_reading'), style: ui(t, 12.5, color: t.ink3)),
+        ),
+      ];
+    }
+    // Строка на КАЖДЫЙ ключ в порту, а не одна на «рабочий». Раздел
+    // называется «Ключи» и обязан показывать ключи: второй YubiKey раньше
+    // был виден строчкой «резерв сведён», а Рутокены не были видны вовсе —
+    // человек считал ключи в портах и в программе и получал разные числа.
+    //
+    // Порядок — не тот, в котором PC/SC перечислил считыватели: сперва
+    // ключ, которым работаем, потом несущие Vault, потом пустые. Человек
+    // ищет глазами свой, а не первый попавшийся.
+    final sorted = [...ports.cards]..sort((a, b) {
+        int rank(CardInPort c) => c.current ? 0 : (c.hasVault ? 1 : 2);
+        final d = rank(a) - rank(b);
+        return d != 0 ? d : a.serial.compareTo(b.serial);
+      });
+    final here = {for (final c in ports.cards) c.serial};
+    return [
+      for (final c in sorted) _token(context, t, c),
+      // Резервы, которых НЕТ в порту: резерв обычно лежит не в машине, и
+      // сказать «он отстал» полезно ровно тогда. У воткнутого ключа то же
+      // самое стоит в его собственной строке.
+      for (final b in ports.known)
+        if (!here.contains(b.serial))
+          _KeyRow(
+            key: ValueKey('key-${b.serial}'),
+            icon: b.stale ? 'diff' : 'shield',
+            tint: b.stale ? t.warn : t.ok,
+            name: '${tr('bk_title')} ${b.serial}',
+            state: tr('kl_away'),
+            stateColor: t.ink3,
+            notes: [
+              if (b.stale)
+                (tr('kl_stale'), true)
+              else if (b.synced == 0)
+                (tr('fr_never'), false)
+              else
+                (trs('kl_synced', _when(b.synced)), false),
+            ],
+            compact: compact,
+          ),
+      // Ключи, с которыми мы работать НЕ умеем. Рутокены сюда не
+      // попадают — они полноценные и стоят выше. Остаётся честная строка
+      // про чужой считыватель: человек видит его в порту, и молчать о нём
+      // нельзя.
+      for (final name in ports.others)
+        _KeyRow(
+          key: ValueKey('other-$name'),
+          icon: 'db',
+          tint: t.ink3,
+          name: tr('tok_other'),
+          notes: [(name, false)],
+          about: tr('tok_other_nolib'),
+          rows: [KvRow(tr('tok_seen_as'), name)],
+          compact: compact,
+        ),
+    ];
+  }
+
+  /// Строка одного ключа: имя, состояние, главное о нём и одно действие.
+  /// Характеристики и остальные действия — под «подробнее». Секретов
+  /// здесь нет: чем пользоваться — в «Секретах».
   Widget _token(BuildContext context, Tk t, CardInPort c) {
     final mine = c.current;
     final factoryCodes = c.factory == true;
     final token = c.isToken;
+    final backup = !mine && c.hasVault && c.synced > 0;
     // У токена код один (PIN) — «свои»/«заводские» множественным
     // числом читались ломано (ревизия).
     String codesOne() {
@@ -346,29 +316,92 @@ class KeysPane extends StatelessWidget {
       return factoryCodes ? tr('tok_codes_factory') : tr('tok_codes_own');
     }
 
-    return InfoCard(
-      // У токена свой значок: две железки в одном списке человек должен
+    // Действия — те же и в том же порядке, что были кнопками карточки.
+    final acts = <_Do>[
+      if (!mine)
+        _Do(tr('tok_make_current'), () => _makeCurrent(context, c)),
+      // Резерв отстал — Vault менялся после последнего слияния. Кнопка
+      // прямо в строке ключа: искать «Свести два ключа» ниже человек не
+      // обязан, а отставший резерв — ровно то, что подводит в аварию.
+      // Свежий резерв обновить тоже можно: это то же слияние.
+      if (backup)
+        _Do(tr('fr_update'), () => _refreshBackup(context, t, c),
+            short: tr('kl_update'), icon: 'rotate', solid: c.stale),
+      // Ключ SSH резерва: закрытая часть основного с карты не выходит,
+      // скопировать её нельзя — у резерва свой ключ, и его надо
+      // разнести туда же, куда пускает основной.
+      if (!mine && !token && c.hasVault && c.slotSsh == false)
+        _Do(tr('ssb_init'), () => _sshInitBackup(context, t, c),
+            icon: 'term', solid: true),
+      if (!mine && !token && c.hasVault && c.slotSsh == true)
+        _Do(tr('ssb_spread'), () => _sshSpread(context, t, c), icon: 'server'),
+      if (!mine && c.hasVault)
+        _Do(tr('tok_verify'), () => _verifyBackup(context, t, c)),
+      // Усилить можно только тот ключ, на котором открыт Vault: для
+      // перехода нужны ключи Vault, а их даёт только открытая сессия.
+      // Порода значения не имеет — у каждой свой потолок.
+      if (mine && !c.atCeiling)
+        _Do(tr('wrap_up_btn'), () => _upgradeWrap(context, c), solid: true),
+      if (mine) _Do(tr('pinc_btn'), () => openPinChange(context, model)),
+      if (!mine)
+        _Do(token ? tr('tok_wipe_ours') : tr('tok_wipe'), () => _wipe(context, t, c),
+            danger: true),
+    ];
+    // Главное — то, что ждёт действия ПРЯМО СЕЙЧАС (оно сплошное); если
+    // ничего не ждёт — привычное для этого ключа: рабочему сменить PIN,
+    // резервному обновиться, остальным — стать рабочим.
+    final main = acts.where((a) => a.solid).firstOrNull ??
+        (mine
+            ? acts.last
+            : (backup ? acts.firstWhere((a) => a.short != null) : acts.first));
+
+    // Что сказать о ключе одной строкой. Сперва то, что требует внимания.
+    // Счётчик попыток у рабочего ключа служба не отдаёт нарочно: запрос
+    // сбросил бы проверку PIN на открытой сессии.
+    final tries = c.pinRetries;
+    final triesNote = tries == null
+        ? null
+        : (
+            trs('kl_pin',
+                '$tries ${plural(tries, tr('kl_try_1'), tr('kl_try_2'), tr('kl_try_5'))}'),
+            tries < 3,
+          );
+    final notes = <(String, bool)>[
+      if (factoryCodes) (token ? tr('kl_factory1') : tr('kl_factory'), true),
+      if (triesNote != null && triesNote.$2) triesNote,
+      if (backup && c.stale) (tr('kl_stale'), true),
+      if (!mine && !token && c.hasVault && c.slotSsh == false) (tr('kl_no_ssh'), true),
+      if (backup && !c.stale) (trs('kl_synced', _when(c.synced)), false),
+      if (!mine && c.hasVault && c.synced == 0) (tr('tok_sub_own'), false),
+      if (!mine && !c.hasVault) (tr('tok_sub_empty'), false),
+      if (triesNote != null && !triesNote.$2) triesNote,
+    ];
+
+    return _KeyRow(
+      key: ValueKey('key-${c.serial}'),
+      // У токена свой значок: два ключа в одном списке человек должен
       // различать взглядом, а не вчитываясь в серийник.
       icon: token ? 'db' : 'key',
-      compact: compact,
-      warn: factoryCodes,
-      tint: mine ? t.acc : t.ok,
-      title: token
+      tint: factoryCodes ? t.warn : (mine ? t.acc : (c.hasVault ? t.ok : t.ink3)),
+      name: token
           ? '${c.model.isEmpty ? tr('brand_rt') : c.model} ${c.serial}'
           : 'YubiKey ${c.serial}',
-      sub: mine
-          ? tr('tok_sub_current')
+      state: mine
+          ? tr('primary')
           : (c.hasVault
-              ? (c.synced > 0 ? tr('tok_sub_backup') : tr('tok_sub_own'))
-              : tr('tok_sub_empty')),
-      trailing: StChip(
-          mine
-              ? tr('primary')
-              : (c.hasVault
-                  ? (c.synced > 0 ? tr('fr_card') : tr('tok_own_chip'))
-                  : tr('tok_blank')),
-          mine ? t.acc : (c.hasVault ? t.ok : t.ink3)),
-      body: Column(children: [
+              ? (c.synced > 0 ? tr('kl_backup') : tr('tok_own_chip'))
+              : tr('tok_blank')),
+      stateColor: mine ? t.acc : (c.hasVault ? t.ok : t.ink3),
+      notes: notes,
+      compact: compact,
+      main: Btn(main.short ?? main.label,
+          solid: main.solid, danger: main.danger, onTap: main.onTap),
+      more: [
+        for (final a in acts)
+          if (!identical(a, main))
+            Btn(a.label, icon: a.icon, solid: a.solid, danger: a.danger, onTap: a.onTap),
+      ],
+      rows: [
         if (c.fw.isNotEmpty) KvRow(tr('fw'), c.fw),
         // У Рутокена нет ни PUK нашего распоряжения, ни кода управления:
         // право записи — сам PIN. Строка про «три кода» здесь была бы
@@ -377,7 +410,7 @@ class KeysPane extends StatelessWidget {
             token ? codesOne() : codes(),
             hot: factoryCodes),
         // Счётчик попыток PIN токен без входа не отдаёт, а входить ради
-        // показа карточки нельзя — это стоило бы попытки.
+        // показа строки нельзя — это стоило бы попытки.
         // Тройка — ЗАВОДСКОЕ умолчание PIV, а не измеренная величина:
         // служба отдаёт остаток (get_pin_retries), предела крейт не
         // сообщает. Наша выдача счётчик не меняет, поэтому для своих
@@ -396,9 +429,9 @@ class KeysPane extends StatelessWidget {
                     ? '${model.status.records}'
                     : (c.synced > 0 ? tr('tok_mirror') : tr('tok_own_n')))
                 : tr('tok_none')),
-        // Чем закрыт ключ Vault на этой железке. Строка важная: она
+        // Чем закрыт ключ Vault на этом ключе. Строка важная: она
         // единственная говорит человеку, чем ДЕЙСТВИТЕЛЬНО защищены его
-        // секреты, если железку унесут, а PIN не узнают.
+        // секреты, если ключ унесут, а PIN не узнают.
         if (c.curve != null)
           KvRow(tr('tok_wrap'), '${c.curve} · ${c.bits} ${tr('tok_bits')}',
               hot: !c.atCeiling),
@@ -414,7 +447,7 @@ class KeysPane extends StatelessWidget {
           // ключ Vault. Разные механизмы, одно и то же назначение.
           KvRow(tr('tok_wrapkey'),
               c.hasVault ? tr('tok_have') : tr('tok_none')),
-        // Присутствие на критичной записи — на ЛЮБОЙ рабочей железке, а
+        // Присутствие на критичной записи — на ЛЮБОМ рабочем ключе, а
         // не только на токене: у ключа с выключенной политикой касания
         // дыра ровно та же, и прятать её за словом «YubiKey» значит
         // обещать защиту, которой нет. Чем именно доказано, считает
@@ -439,38 +472,6 @@ class KeysPane extends StatelessWidget {
           KvRow(tr('fr_card'),
               c.stale ? tr('fr_stale') : '${tr('fr_fresh')} · ${_when(c.synced)}',
               hot: c.stale),
-      ]),
-      actions: [
-        if (!mine)
-          Btn(tr('tok_make_current'),
-              onTap: () => _makeCurrent(context, c)),
-        // Резерв отстал — Vault менялся после последнего слияния. Кнопка
-        // прямо на карточке: искать мастер «Слить ключи» ниже человек не
-        // обязан, а отставший резерв — ровно то, что подводит в аварию.
-        if (!mine && c.synced > 0 && c.stale)
-          Btn(tr('fr_update'), solid: true, icon: 'rotate',
-              onTap: () => _refreshBackup(context, t, c)),
-        // Ключ SSH резерва: закрытая часть основного с карты не выходит,
-        // скопировать её нельзя — у резерва свой ключ, и его надо
-        // разнести туда же, куда пускает основной.
-        if (!mine && !token && c.hasVault && c.slotSsh == false)
-          Btn(tr('ssb_init'), solid: true, icon: 'term',
-              onTap: () => _sshInitBackup(context, t, c)),
-        if (!mine && !token && c.hasVault && c.slotSsh == true)
-          Btn(tr('ssb_spread'), icon: 'server',
-              onTap: () => _sshSpread(context, t, c)),
-        if (!mine && c.hasVault)
-          Btn(tr('tok_verify'), onTap: () => _verifyBackup(context, t, c)),
-        // Усилить можно только ту железку, на которой открыт Vault: для
-        // перехода нужны ключи Vault, а их даёт только открытая сессия.
-        // Порода значения не имеет — у каждой свой потолок.
-        if (mine && !c.atCeiling)
-          Btn(tr('wrap_up_btn'), solid: true,
-              onTap: () => _upgradeWrap(context, c)),
-        if (mine) Btn(tr('pinc_btn'), onTap: () => openPinChange(context, model)),
-        if (!mine)
-          Btn(token ? tr('tok_wipe_ours') : tr('tok_wipe'), danger: true,
-              onTap: () => _wipe(context, t, c)),
       ],
     );
   }
@@ -905,4 +906,308 @@ class KeysPane extends StatelessWidget {
     ));
   }
 
+}
+
+/// Строка под курсором чуть светлеет: это строка-действие, а не подпись.
+class _RowTap extends StatefulWidget {
+  final VoidCallback? onTap;
+  final String label;
+  final Widget child;
+  const _RowTap({required this.onTap, required this.label, required this.child});
+
+  @override
+  State<_RowTap> createState() => _RowTapState();
+}
+
+class _RowTapState extends State<_RowTap> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).extension<Tk>()!;
+    final on = widget.onTap != null;
+    return Semantics(
+      button: on,
+      label: widget.label,
+      child: MouseRegion(
+        cursor: on ? SystemMouseCursors.click : MouseCursor.defer,
+        onEnter: on ? (_) => setState(() => _hover = true) : null,
+        onExit: on ? (_) => setState(() => _hover = false) : null,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            color: _hover ? t.surf3.withValues(alpha: .6) : t.surf3.withValues(alpha: 0),
+            child: widget.child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Ключ одной строкой: значок, имя, состояние, главное о нём и одно
+/// действие. Нажатие на строку раскрывает «подробнее» — характеристики и
+/// остальные действия над этим ключом, как пункт в «Готовности».
+class _KeyRow extends StatefulWidget {
+  final String icon;
+  final Color tint;
+  final String name;
+  /// Состояние словом: «в работе», «резервный». Пусто — не показываем.
+  final String state;
+  final Color? stateColor;
+  /// Что сказать о ключе одной строкой: текст и «требует внимания».
+  /// Самое важное — первым: в узком окне показываем только его.
+  final List<(String, bool)> notes;
+  final bool compact;
+  final Widget? main;
+  /// Под «подробнее»: пояснение, строки «что — значение», прочие действия.
+  final String? about;
+  final List<Widget> rows;
+  final List<Widget> more;
+  const _KeyRow({
+    super.key,
+    required this.icon,
+    required this.tint,
+    required this.name,
+    this.state = '',
+    this.stateColor,
+    this.notes = const [],
+    required this.compact,
+    this.main,
+    this.about,
+    this.rows = const [],
+    this.more = const [],
+  });
+
+  @override
+  State<_KeyRow> createState() => _KeyRowState();
+}
+
+class _KeyRowState extends State<_KeyRow> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).extension<Tk>()!;
+    final w = widget;
+    final canOpen = w.about != null || w.rows.isNotEmpty || w.more.isNotEmpty;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      _RowTap(
+        label: w.name,
+        onTap: canOpen ? () => setState(() => _open = !_open) : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          child: Row(children: [
+            Ic(w.icon, 16, w.tint),
+            const SizedBox(width: 10),
+            Expanded(child: LayoutBuilder(builder: (context, box) => _text(context, t, box.maxWidth, canOpen))),
+            if (w.main != null) ...[const SizedBox(width: 8), w.main!],
+          ]),
+        ),
+      ),
+      AnimatedSize(
+        duration: const Duration(milliseconds: 220),
+        curve: ease,
+        alignment: Alignment.topCenter,
+        child: !(_open && canOpen)
+            ? const SizedBox(width: double.infinity)
+            : Padding(
+                padding: const EdgeInsets.fromLTRB(38, 0, 12, 12),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  if (w.about != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text(w.about!, style: ui(t, 11.5, color: t.ink3)),
+                    ),
+                  ...w.rows,
+                  if (w.more.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Wrap(spacing: 7, runSpacing: 7, children: w.more),
+                  ],
+                ]),
+              ),
+      ),
+    ]);
+  }
+
+  /// Текст строки: имя и состояние, под ними — главное о ключе и
+  /// «подробнее».
+  ///
+  /// Имя с серийником многоточием не режем — по серийнику ключи и
+  /// различают. Поэтому состояние стоит рядом с именем, только пока
+  /// влезает; не влезло — уходит в начало второй строки, а если и там
+  /// тесно — на свою собственную. Ширину считаем заранее: иначе в узком
+  /// окне одна строка списка выходила в два ряда, а соседняя в три.
+  Widget _text(BuildContext context, Tk t, double width, bool canOpen) {
+    final w = widget;
+    final scaler = MediaQuery.textScalerOf(context);
+    // Мерить надо тем же стилем, каким рисует Text: он подмешивает стиль
+    // окружения (у Material там разрядка букв), и без него имя выходило
+    // на несколько пикселей уже настоящего — и резалось многоточием.
+    final around = DefaultTextStyle.of(context).style;
+    double wide(String s, TextStyle style) {
+      final p = TextPainter(
+          text: TextSpan(text: s, style: around.merge(style)),
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+          textScaler: scaler)
+        ..layout();
+      final v = p.width;
+      p.dispose();
+      return v;
+    }
+
+    final sc = w.stateColor ?? t.ink3;
+    final nameStyle = ui(t, 12.5, weight: 600);
+    final subStyle = ui(t, 11.5, color: t.ink3);
+    final all = (w.compact ? w.notes.take(1) : w.notes).toList();
+    final hot = [for (final n in all) if (n.$2) n];
+    final hasState = w.state.isNotEmpty;
+    final stateW = hasState ? 6 + 5 + wide(w.state, subStyle) : 0.0;
+    final inline = !hasState || wide(w.name, nameStyle) + 8 + stateW <= width;
+    final below = hasState && !inline;
+    final sepW = wide(' · ', subStyle);
+    final moreW = canOpen ? wide(tr('kl_more'), subStyle) + 4 + wide('›', subStyle) : 0.0;
+
+    // Влезет ли нижняя строка: состояние (если ему не хватило места у
+    // имени), заметки и «подробнее» — через точку.
+    bool fits(bool withState, List<(String, bool)> ns) {
+      var total = 0.0;
+      var parts = 0;
+      void add(double v) {
+        total += (parts > 0 ? sepW : 0) + v;
+        parts++;
+      }
+
+      if (withState) add(stateW);
+      if (ns.isNotEmpty) add(wide(ns.map((n) => n.$1).join(' · '), subStyle));
+      if (canOpen) add(moreW);
+      return total <= width;
+    }
+
+    // Чем жертвуем, когда тесно, по порядку: спокойной заметкой (она есть
+    // под «подробнее»), потом высотой — состояние, а за ним и тревожная
+    // заметка уходят на свою строку. Тревожное не прячем никогда.
+    var shown = all;
+    var stateAlone = false, notesAlone = false;
+    if (fits(below, all)) {
+      // всё в одну строку
+    } else if (fits(below, hot)) {
+      shown = hot;
+    } else if (below && fits(false, hot)) {
+      shown = hot;
+      stateAlone = true;
+    } else {
+      shown = hot;
+      notesAlone = hot.isNotEmpty;
+      stateAlone = below && !fits(true, const []);
+    }
+
+    final state = Row(mainAxisSize: MainAxisSize.min, children: [
+      Container(width: 6, height: 6, decoration: BoxDecoration(shape: BoxShape.circle, color: sc)),
+      const SizedBox(width: 5),
+      Text(w.state, style: ui(t, 11.5, color: sc)),
+    ]);
+    InlineSpan notesSpan(bool lead) => TextSpan(children: [
+          for (final (i, n) in shown.indexed) ...[
+            if (i > 0 || lead) TextSpan(text: ' · ', style: subStyle),
+            TextSpan(text: n.$1, style: ui(t, 11.5, color: n.$2 ? t.warn : t.ink3)),
+          ],
+        ]);
+    final stateLast = below && !stateAlone;
+    final notesLast = shown.isNotEmpty && !notesAlone;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Flexible(
+          child: Text(w.name, style: nameStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+        if (hasState && inline) ...[const SizedBox(width: 8), state],
+      ]),
+      if (stateAlone) ...[const SizedBox(height: 1), state],
+      if (notesAlone) ...[
+        const SizedBox(height: 1),
+        Text.rich(notesSpan(false), maxLines: 1, overflow: TextOverflow.ellipsis),
+      ],
+      if (stateLast || notesLast || canOpen) ...[
+        const SizedBox(height: 2),
+        Row(children: [
+          if (stateLast) state,
+          if (notesLast)
+            Flexible(
+              child: Text.rich(notesSpan(stateLast), maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+          if (canOpen) ...[
+            Text(stateLast || notesLast ? ' · ${tr('kl_more')}' : tr('kl_more'), style: subStyle),
+            const SizedBox(width: 4),
+            AnimatedRotation(
+              turns: _open ? .25 : 0,
+              duration: const Duration(milliseconds: 200),
+              curve: ease,
+              child: Text('›', style: subStyle),
+            ),
+          ],
+        ]),
+      ],
+    ]);
+  }
+}
+
+/// Действие строкой: название, пояснение одной строкой, справа — состояние
+/// словом (где оно есть) и «›».
+class _ActRow extends StatelessWidget {
+  final String title, sub;
+  final String? note;
+  final Color? noteColor;
+  final bool danger;
+  /// Низкое окно: пояснение уходит в подсказку, строка — в один ряд.
+  final bool tight;
+  final VoidCallback onTap;
+  const _ActRow({
+    super.key,
+    required this.title,
+    required this.sub,
+    this.note,
+    this.noteColor,
+    this.danger = false,
+    this.tight = false,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).extension<Tk>()!;
+    final row = _RowTap(
+      label: title,
+      onTap: onTap,
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: tight ? 7 : 8),
+        child: Row(children: [
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title,
+                  style: ui(t, 12.5, weight: 600, color: danger ? t.crit : t.ink),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
+              if (!tight)
+                Text(sub,
+                    style: ui(t, 11.5, color: t.ink3),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis),
+            ]),
+          ),
+          if (note != null) ...[
+            const SizedBox(width: 8),
+            Text(note!, style: ui(t, 11.5, color: noteColor ?? t.ink3)),
+          ],
+          const SizedBox(width: 8),
+          Text('›', style: ui(t, 15, color: danger ? t.crit : t.ink3)),
+        ]),
+      ),
+    );
+    return tight
+        ? Tooltip(message: sub, waitDuration: const Duration(milliseconds: 400), child: row)
+        : row;
+  }
 }

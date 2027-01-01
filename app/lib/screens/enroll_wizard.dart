@@ -225,7 +225,7 @@ class _EnrollState extends State<_Enroll> {
   Future<void> _onPin(List<int> digits) async {
     // Нынешний PIN токена — запоминаем и идём заводить Vault.
     if (_s == _S.curpin) {
-      if (digits.length < 6) {
+      if (digits.length < rtPinMin) {
         setState(() => _error = tr('ew_pin_short_rt'));
         return;
       }
@@ -234,8 +234,8 @@ class _EnrollState extends State<_Enroll> {
       return;
     }
     if (_s == _S.pin1) {
-      if (digits.length < 6) {
-        setState(() => _error = tr('e_pin_len'));
+      if (digits.length < (_token ? rtPinMin : 6)) {
+        setState(() => _error = tr(_token ? 'e_pin_len_rt' : 'e_pin_len'));
         return;
       }
       _first = digits;
@@ -536,8 +536,8 @@ class _EnrollState extends State<_Enroll> {
           key: const ValueKey('curpin'),
           // Длина чужого кода нам неизвестна: заводской у Рутокена
           // восьмизначный, заданный нами — шесть-восемь.
-          length: 12,
-          minLength: 6,
+          length: rtPinCurMax,
+          minLength: rtPinMin,
           error: _error != null,
           onComplete: _onPin,
         ),
@@ -564,7 +564,7 @@ class _EnrollState extends State<_Enroll> {
         t,
         first ? tr('ew_pin_new') : tr('ew_pin_again'),
         first
-            ? tr('ew_pin_new_s')
+            ? tr(_token ? 'ew_pin_new_s_rt' : 'ew_pin_new_s')
             : tr('ew_pin_again_s'),
       ),
       if (_error != null) ...[
@@ -574,7 +574,7 @@ class _EnrollState extends State<_Enroll> {
       const SizedBox(height: 18),
       // 6–8 цифр — как и обещает текст выше: жёсткая шестёрка не давала
       // задумать восьмизначный PIN (ревизия).
-      PinPad(key: ValueKey(_s), length: 8, minLength: 6,
+      PinPad(key: ValueKey(_s), length: 8, minLength: _token ? rtPinMin : 6,
           error: _error != null, onComplete: _onPin),
       const SizedBox(height: 12),
       // Уйти с шага ввода, ничего не сделав, безопасно — и это должно

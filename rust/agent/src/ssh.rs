@@ -1,28 +1,3 @@
-//! Канал ssh-agent: SSH, SCP, SFTP, git, VS Code Remote, Ansible, RouterOS.
-//!
-//! Говорим штатным протоколом агента (draft-miller-ssh-agent), поэтому
-//! клиент не нужен свой: `ssh` видит обычный агент через SSH_AUTH_SOCK.
-//!
-//! Приватного ключа у нас нет и быть не может — он на железке и наружу
-//! не выходит. Поэтому агент умеет ровно две вещи: перечислить открытый
-//! ключ и подписать. Добавление и удаление ключей отклоняем: класть в
-//! такой агент софтовый ключ означало бы обойти железо.
-//!
-//! **Железки две, алгоритм один.** У YubiKey ключ живёт в слоте 9A, у
-//! Рутокена — парой под ярлыком `xfloat-ssh`; и там и там это RSA-2048,
-//! и наружу уходят одинаковые `rsa-sha2-256`/`rsa-sha2-512`. Сервер
-//! разницы не видит вовсе — как и обещано: одна и та же работа, разные
-//! железки под ней.
-//!
-//! Разница ровно в одном месте, и она техническая: PIV делает голое
-//! возведение в степень, поэтому набивку PKCS#1 v1.5 мы собираем сами;
-//! PKCS#11 в режиме `CKM_RSA_PKCS` добавляет её на борту и ждёт на входе
-//! готовый DigestInfo — тот самый, что мы и так считаем.
-//!
-//! Транспорт: на macOS и Linux — unix-сокет; на Windows — свой
-//! именованный канал `\\.\pipe\xfloat-ssh-agent-<пользователь>` (DACL только на
-//! этого человека, см. plat::pipe). Штатный `openssh-ssh-agent` занят
-//! службой Windows; Pageant IPC (PuTTY, WinSCP) не делаем.
 
 use crate::daemon::t2;
 use crate::card;
@@ -383,7 +358,7 @@ const DI_SHA512: [u8; 19] = [
 /// политика PIN (проверен при разблокировке) и политика касания; у
 /// Рутокена кнопки нет, и подпись держится на PIN открытой сессии — то
 /// же, что и на ключе с выключенным касанием (см. presence.rs).
-fn sign(data: &[u8], flags: u32, client_pid: i32) -> Result<(&'static str, Vec<u8>)> {
+fn sign(data: &[u8], flags: u32, client_pid: i32, who: &str, dest: &str) -> Result<(&'static str, Vec<u8>)> {
     // SHA-1 не подписываем. OpenSSH с 8.8 сам не принимает `ssh-rsa`,
     // а молча подписать слабым хешем хуже, чем отказать вслух.
     let (alg, di) = if flags & FLAG_RSA_SHA2_512 != 0 {
@@ -410,25 +385,52 @@ fn sign(data: &[u8], flags: u32, client_pid: i32) -> Result<(&'static str, Vec<u
                     .map(|b| b.to_vec())
                     .map_err(|e| anyhow!("{}", crate::f2!("подпись в слоте 9A не прошла: {e} — коснитесь ключа", "signing in slot 9A failed: {e} — touch the key")))
             };
+            let redone = PIN_REDONE.load(std::sync::atomic::Ordering::SeqCst);
+            // Время — самой подписи, с момента, когда ключ достался нам:
+            // ожидание своей очереди к ключу сюда не входит.
+            let began = std::cell::Cell::new(std::time::Instant::now());
             let first = {
                 let _touch = crate::daemon::Touching::begin();
-                card::with_verified(|yk| do_sign(yk))
+                card::with_verified(|yk| {
+                    began.set(std::time::Instant::now());
+                    do_sign(yk)
+                })
             };
             match first {
                 Ok(v) => v,
-                Err(e) if e.to_string().contains("authentication") => {
+                Err(e) if e.to_string().contains("authentication") && !waited_for_touch(began.get().elapsed()) => {
                     eprintln!("ssh: 9A — PIN на карте сброшен, прошу подтвердить заново");
                     if let Some(pin) = crate::daemon::ai_pin_for(client_pid) {
                         let _touch = crate::daemon::Touching::begin();
                         card::with_pin(&pin, |yk| do_sign(yk))?
                     } else {
-                    let pin = crate::daemon::prompt_secret(
-                        t2("Вход по SSH: подтвердите PIN", "SSH login: confirm your PIN"),
-                        t2("Войти", "Sign in"),
-                    )?
-                    .ok_or_else(|| anyhow!("{}", t2("PIN не введён — вход по SSH отменён", "PIN not entered — the SSH login was cancelled")))?;
-                    let _touch = crate::daemon::Touching::begin();
-                    card::with_pin(&pin, |yk| do_sign(yk))?
+                        // Один вопрос на всех: три входа разом (ssh пробует
+                        // подряд, приложение открывает несколько соединений)
+                        // давали три окна PIN друг за другом.
+                        static ONE_ASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                        let _one = ONE_ASK.lock().unwrap_or_else(|e| e.into_inner());
+                        // Пока ждали очереди, PIN подтвердили для другого
+                        // входа — пробуем без вопроса.
+                        let again = if PIN_REDONE.load(std::sync::atomic::Ordering::SeqCst) != redone {
+                            let _touch = crate::daemon::Touching::begin();
+                            card::with_verified(|yk| do_sign(yk)).ok()
+                        } else {
+                            None
+                        };
+                        match again {
+                            Some(v) => v,
+                            None => {
+                                let pin = crate::daemon::prompt_secret(
+                                    &pin_ask_title(who, dest),
+                                    t2("Войти", "Sign in"),
+                                )?
+                                .ok_or_else(|| anyhow!("{}", t2("PIN не введён — вход по SSH отменён", "PIN not entered — the SSH login was cancelled")))?;
+                                let _touch = crate::daemon::Touching::begin();
+                                let v = card::with_pin(&pin, |yk| do_sign(yk))?;
+                                PIN_REDONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                v
+                            }
+                        }
                     }
                 }
                 Err(e) => return Err(e),
@@ -445,21 +447,131 @@ fn sign(data: &[u8], flags: u32, client_pid: i32) -> Result<(&'static str, Vec<u
     Ok((alg, out))
 }
 
+// ── пропуск на время доступа (pass.rs) ──────────────────────────────────
+
+/// Открытый ключ рабочей железки — им подписан пропуск, его же строка
+/// `cert-authority` лежит на серверах.
+pub(crate) fn ca_key() -> Result<KeyData> {
+    let (blob, _) = pub_parts()?;
+    Ok(PublicKey::from_bytes(&blob)
+        .map_err(|e| anyhow!("{}", crate::f2!("открытый ключ не разобран: {e}", "the public key cannot be parsed: {e}")))?
+        .key_data()
+        .clone())
+}
+
+pub(crate) fn ca_sign(data: &[u8], pin: &str) -> Result<Vec<u8>> {
+    let mut di = DI_SHA512.to_vec();
+    di.extend_from_slice(&Sha512::digest(data));
+    let raw = match crate::device::current() {
+        Some(crate::device::Kind::Rt) => crate::rtcard::with_verified(|h| h.ssh_sign(&di))?,
+        _ => {
+            let block = pkcs1_v15(&di)?;
+            let _touch = crate::daemon::Touching::begin();
+            card::with_pin(pin, |yk| {
+                piv::sign_data(yk, &block, SSH_ALG, SLOT_SSH)
+                    .map(|b| b.to_vec())
+                    .map_err(|e| anyhow!("{}", crate::f2!("подпись в слоте 9A не прошла: {e} — коснитесь ключа", "signing in slot 9A failed: {e} — touch the key")))
+            })?
+        }
+    };
+    if raw.len() != RSA_BYTES {
+        bail!("{}", crate::f2!("ключ вернул подпись длиной {} вместо {RSA_BYTES}", "the device returned a signature of length {} instead of {RSA_BYTES}", raw.len()));
+    }
+    Ok(raw)
+}
+
+/// Привязка соединения к сессии входа. Через проброшенный агент пропуск
+/// не работает вовсе — даже когда проброс разрешён ключу.
+fn auth_bind(binds: &[Bind]) -> Option<&Bind> {
+    if binds.iter().any(|b| b.forwarded) {
+        return None;
+    }
+    binds.last()
+}
+
+/// Пропуск этого процесса — если он из сессии агента с доступом, а сессия
+/// ssh — с сервером из записей этого доступа.
+fn pass_offer(who: &peer::Peer, binds: &[Bind]) -> Option<(Vec<u8>, String)> {
+    let (pass, _) = crate::daemon::pass_for(who.pid)?;
+    if !pass.valid(now_secs()) {
+        return None;
+    }
+    let b = auth_bind(binds)?;
+    pass.target(&crate::pass::Known::load(), &b.key, None)?;
+    Some((pass.blob().to_vec(), format!("xfloat pass {}", pass.key_id())))
+}
+
+fn pass_sign(pass: &crate::pass::Pass, grant: &str, data: &[u8], who: &peer::Peer, binds: &[Bind]) -> Result<Vec<u8>> {
+    let (client, _, cmd) = describe_client(who.pid);
+    let agent = format!("ai:{grant}");
+    // В журнале — имя доступа; каким чатом пришли — в подробностях.
+    let from = if client == agent { String::new() } else { format!(" · {}", client.trim_start_matches("ai:")) };
+    let checked = auth_bind(binds)
+        .ok_or_else(|| anyhow!("{}", t2("ssh не привязал соединение к сессии — пропуск не действует",
+                                        "ssh did not bind the connection to a session — the pass does not apply")))
+        .and_then(|b| crate::pass::check(pass, &crate::pass::Known::load(), data, &b.key, &b.sid, now_secs()));
+    let t = match checked {
+        Ok(t) => t,
+        Err(e) => {
+            crate::audit::log_detail("ssh_sign", "", &agent, false,
+                &format!("{}: {e}{from} · {cmd}", t2("пропуск не подошёл", "the pass did not apply")));
+            return Err(e);
+        }
+    };
+    let sig = pass.sign(data)?;
+    // Соединение с сервером — чтобы при отзыве найти этот ssh, даже если
+    // он ушёл в фон под другим номером.
+    let tcp: Vec<_> = crate::procinfo::tcp_conns(who.pid).into_iter().filter(|c| c.rport == t.port).collect();
+    // Просьба о подписи приходит, когда сервер уже согласился на ключ. Но
+    // «ходить напрямую» — только если этот ssh соединён с сервером сам:
+    // у входа через промежуточный хост своего соединения нет, и простой
+    // ssh агента до такого сервера не достучался бы.
+    if !tcp.is_empty() {
+        pass.note_works(&t);
+    }
+    if let Some(start) = crate::daemon::proc_start(who.pid) {
+        pass.note_used(crate::pass::Proc { pid: who.pid, start, tcp });
+    }
+    crate::audit::log_detail("ssh_sign", &t.words(), &agent, true,
+        &format!("{}{from} · {cmd}", t2("по пропуску, без касания", "by the pass, no touch")));
+    println!("ssh: вход по пропуску · {} (pid {}) · {agent} → {}", bind_context(binds), who.pid, t.words());
+    let mut out = vec![SIGN_RESPONSE];
+    put_str(&mut out, &sig);
+    Ok(out)
+}
+
+/// ssh из сессии агента дошёл до аппаратного ключа на сервере из пропуска:
+/// пропуск шёл первым, значит, сервер его не принял (строку убрали).
+/// Отметку «принимает» снимаем — следующие входы пойдут по соединению
+/// xFloat, а не будут раз за разом просить касание.
+fn pass_rejected(who: &peer::Peer, binds: &[Bind], data: &[u8]) {
+    let Some((pass, grant)) = crate::daemon::pass_for(who.pid) else { return };
+    let Some(b) = auth_bind(binds) else { return };
+    let Some(a) = crate::pass::parse_auth(data) else { return };
+    if let Some(t) = pass.target(&crate::pass::Known::load(), &b.key, Some(a.user)) {
+        if pass.unwork(&t) {
+            println!("ssh: сервер {} больше не принимает пропуск · ai:{grant}", t.words());
+        }
+    }
+}
+
 // ── протокол ────────────────────────────────────────────────────────────
 
-fn identities() -> Result<Vec<u8>> {
-    let mut out = vec![IDENTITIES_ANSWER];
+fn identities(who: &peer::Peer, binds: &[Bind]) -> Result<Vec<u8>> {
+    let mut keys: Vec<(Vec<u8>, String)> = Vec::new();
+    // Пропуск — первым: ssh пробует ключи по порядку, и до аппаратного
+    // (с касанием) дело дойдёт, только если сервер пропуск не принял.
+    keys.extend(pass_offer(who, binds));
     match pub_parts() {
-        Ok((b, label)) => {
-            out.extend_from_slice(&1u32.to_be_bytes());
-            put_str(&mut out, &b);
-            put_str(&mut out, label.as_bytes());
-        }
-        Err(e) => {
-            // Ключа нет — это не ошибка протокола, это пустой агент.
-            eprintln!("ssh: ключей не отдаём — {e}");
-            out.extend_from_slice(&0u32.to_be_bytes());
-        }
+        Ok(k) => keys.push(k),
+        // Ключа нет — это не ошибка протокола, это агент без него.
+        Err(e) => eprintln!("ssh: ключ не отдаём — {e}"),
+    }
+    let mut out = vec![IDENTITIES_ANSWER];
+    out.extend_from_slice(&(keys.len() as u32).to_be_bytes());
+    for (blob, label) in &keys {
+        put_str(&mut out, blob);
+        put_str(&mut out, label.as_bytes());
     }
     Ok(out)
 }
@@ -476,6 +588,97 @@ fn remember_pub(blob: &[u8], label: &str) {
     }
 }
 
+/// Сколько раз PIN подтверждали заново в окне «Вход по SSH» — чтобы входы,
+/// ждавшие своей очереди на вопрос, не спрашивали то же самое ещё раз.
+static PIN_REDONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Ключ ждал касания (и не дождался), а не отверг подпись с порога.
+/// YubiKey ждёт палец 15 секунд; сброшенный PIN отвергает за доли секунды.
+/// Порог — с запасом в обе стороны.
+fn waited_for_touch(took: std::time::Duration) -> bool {
+    took >= std::time::Duration::from_secs(8)
+}
+
+fn pin_ask_title(who: &str, dest: &str) -> String {
+    let who = who.strip_prefix("ai:").unwrap_or(who);
+    // «pid 123» человеку ничего не говорит.
+    let who = if who.starts_with("pid ") || who.is_empty() { t2("программа на этом компьютере", "a program on this computer") } else { who };
+    if dest.is_empty() {
+        crate::f2!("Вход по SSH — {}. Ключ просит PIN заново", "SSH login — {}. The key asks for the PIN again", who)
+    } else {
+        crate::f2!("Вход по SSH на {} — {}. Ключ просит PIN заново", "SSH login to {} — {}. The key asks for the PIN again", dest, who)
+    }
+}
+
+
+const QUIET_STEPS: [u64; 3] = [30, 120, 300];
+
+/// Молчание одного клиента.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Quiet {
+    /// До какого времени не спрашиваем.
+    until: u64,
+    misses: u32,
+    /// Сколько входов отклонено без запроса за это молчание.
+    skipped: u32,
+}
+
+static QUIET: std::sync::Mutex<Option<std::collections::HashMap<String, Quiet>>> =
+    std::sync::Mutex::new(None);
+
+/// Что делать со входом агента.
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    Pass(u32),
+    Quiet,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn quiet_gate(client: &str, now: u64) -> Gate {
+    let mut m = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+    quiet_gate_in(m.get_or_insert_with(Default::default), client, now)
+}
+
+fn quiet_gate_in(m: &mut std::collections::HashMap<String, Quiet>, client: &str, now: u64) -> Gate {
+    match m.get_mut(client) {
+        Some(q) if now < q.until => {
+            q.skipped = q.skipped.saturating_add(1);
+            Gate::Quiet
+        }
+        // Срок вышел: спрашиваем снова. Счёт промахов остаётся — не
+        // ответит и на этот раз, молчание будет длиннее.
+        Some(q) => Gate::Pass(std::mem::take(&mut q.skipped)),
+        None => Gate::Pass(0),
+    }
+}
+
+fn quiet_start(client: &str, now: u64) -> u64 {
+    let mut m = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+    quiet_start_in(m.get_or_insert_with(Default::default), client, now)
+}
+
+fn quiet_start_in(m: &mut std::collections::HashMap<String, Quiet>, client: &str, now: u64) -> u64 {
+    let q = m.entry(client.to_string()).or_default();
+    let secs = QUIET_STEPS[(q.misses as usize).min(QUIET_STEPS.len() - 1)];
+    q.misses = q.misses.saturating_add(1);
+    q.until = now + secs;
+    q.skipped = 0;
+    secs
+}
+
+pub(crate) fn quiet_clear() {
+    if let Some(m) = QUIET.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.clear();
+    }
+}
+
+fn owner_absent(err: &str) -> bool {
+    err.contains("9A") || err.contains("PIN не введён") || err.contains("PIN not entered")
+}
+
 #[cfg(unix)]
 fn describe_client(pid: i32) -> (String, String, String) {
     fn ps(pid: i32, field: &str) -> String {
@@ -490,8 +693,14 @@ fn describe_client(pid: i32) -> (String, String, String) {
             .and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default()
     }
-    let cmd = ps(pid, "command");
-    let dest = dest_of(&cmd);
+    let (cmd, dest) = match crate::procinfo::args_of(pid) {
+        Some(a) if !a.is_empty() => (a.join(" "), dest_of_argv(&a)),
+        _ => {
+            let cmd = ps(pid, "command");
+            let dest = dest_of(&cmd);
+            (cmd, dest)
+        }
+    };
     // Кто: вверх по родителям до узнаваемой программы.
     let mut who = String::new();
     let mut p = pid;
@@ -530,6 +739,53 @@ fn describe_client(pid: i32) -> (String, String, String) {
     }
     let short: String = cmd.chars().take(160).collect();
     (who, dest, short)
+}
+
+fn dest_of_argv(argv: &[String]) -> String {
+    const WITH_ARG: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+    let mut it = argv.iter().skip(1);
+    let (mut login, mut hostname, mut name) = (String::new(), String::new(), String::new());
+    while let Some(a) = it.next() {
+        if a == "--" {
+            name = it.next().cloned().unwrap_or_default();
+            break;
+        }
+        let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            name = a.clone();
+            break;
+        };
+        // Значение флага — остаток этого же аргумента или следующий.
+        if let Some((i, c)) = flags.char_indices().find(|(_, c)| WITH_ARG.contains(*c)) {
+            let rest = &flags[i + c.len_utf8()..];
+            let val = if rest.is_empty() { it.next().cloned().unwrap_or_default() } else { rest.to_string() };
+            match c {
+                'l' if login.is_empty() => login = val,
+                'o' => {
+                    let (k, v) = val.trim().split_once(|ch: char| ch == '=' || ch.is_whitespace()).unwrap_or((&val, ""));
+                    let v = v.trim().trim_start_matches('=').trim().trim_matches('"');
+                    if hostname.is_empty() && k.eq_ignore_ascii_case("hostname") {
+                        hostname = v.to_string();
+                    } else if login.is_empty() && k.eq_ignore_ascii_case("user") {
+                        login = v.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Логин в самом адресе (`user@host`) сильнее опций.
+    let (user, host) = match name.rsplit_once('@') {
+        Some((u, h)) => (u.to_string(), h.to_string()),
+        None => (login, name),
+    };
+    let host = if hostname.is_empty() { host } else { hostname };
+    if host.is_empty() {
+        String::new()
+    } else if user.is_empty() {
+        host
+    } else {
+        format!("{user}@{host}")
+    }
 }
 
 /// Куда идёт ssh: первый аргумент, который не флаг и не значение флага.
@@ -611,16 +867,62 @@ fn sign_request(body: &[u8], who: &peer::Peer, binds: &[Bind], allow_forwarded: 
             );
         }
 
+        // Просят подписать пропуском — своя дорога: без железки.
+        if let Some((pass, grant)) = crate::daemon::pass_for(who.pid).filter(|(p, _)| p.blob() == key) {
+            return pass_sign(&pass, &grant, data, who, binds);
+        }
+
         let (ours, label) = pub_parts()?;
         if key != ours {
             bail!("{}", t2("просят подписать чужим ключом", "asked to sign with someone else's key"));
         }
+        pass_rejected(who, binds, data);
         // Кто и куда входит — до подписи: короткая команда ssh может
         // закончиться раньше, чем мы её разглядим.
         let (client, dest, cmd) = describe_client(who.pid);
-        let signed = sign(data, flags, who.pid);
-        crate::audit::log_detail("ssh_sign", &dest, &client, signed.is_ok(), &cmd);
-        crate::daemon::ai_note_ssh(&client, &dest);
+        // У этого ssh агента соединение xFloat уже открыто (отметка
+        // посредника, mcp_route.rs), а он пришёл за подписью ключом —
+        // значит, сам задал ControlPath и пошёл мимо. Касания не просим:
+        // вход без него у агента есть, подсказку он получил в stderr.
+        if crate::daemon::ssh_routed(who.pid) {
+            crate::audit::log_detail("ssh_sign", &dest, &client, false, &format!("{} · {cmd}", t2(
+                "мимо соединения xFloat — отклонено, владельца не спрашивали",
+                "bypassed the xFloat connection — refused without asking the owner")));
+            bail!("{}", t2("у этого ssh есть соединение xFloat — подпись ключом не нужна",
+                           "this ssh has an xFloat connection — no key signature is needed"));
+        }
+        let now = now_secs();
+        let ai = client.starts_with("ai:");
+        if ai {
+            match quiet_gate(&client, now) {
+                Gate::Quiet => bail!("{}", t2(
+                    "владелец не ответил на прошлый вход этого агента — пока не спрашиваю",
+                    "the owner did not answer this agent's previous login — not asking for now")),
+                Gate::Pass(skipped) if skipped > 0 => {
+                    crate::audit::log_detail("ssh_sign", "", &client, false, &crate::f2!(
+                        "пока владелец не отвечал, отклонено входов без запроса: {}",
+                        "while the owner was away, logins refused without asking: {}", skipped));
+                }
+                Gate::Pass(_) => {}
+            }
+        }
+        let signed = sign(data, flags, who.pid, &client, &dest);
+        let mut detail = cmd.clone();
+        match &signed {
+            Ok(_) => quiet_clear(),
+            Err(e) if ai && owner_absent(&e.to_string()) => {
+                // Время — после ожидания: подпись могла ждать касания 15 с
+                // или PIN — минуту.
+                let secs = quiet_start(&client, now_secs());
+                detail = format!("{cmd} · {}", crate::f2!(
+                    "владелец не ответил — {} с входы этой программы отклоняются без запроса",
+                    "the owner did not answer — for {} s this program's logins are refused without asking",
+                    secs));
+            }
+            Err(_) => {}
+        }
+        crate::audit::log_detail("ssh_sign", &dest, &client, signed.is_ok(), &detail);
+        crate::daemon::ai_note_ssh(&client, &dest, who.pid);
         let (alg, sig) = signed?;
         // Открытую часть рабочего ключа — в хранилище открытых ключей:
         // проба серверов берёт её оттуда и к самому ключу не ходит
@@ -645,7 +947,7 @@ fn sign_request(body: &[u8], who: &peer::Peer, binds: &[Bind], allow_forwarded: 
 
 fn handle(msg: &[u8], who: &peer::Peer, binds: &mut Vec<Bind>, allow_forwarded: bool) -> Vec<u8> {
     match msg.first().copied() {
-        Some(REQUEST_IDENTITIES) => identities().unwrap_or_else(|_| vec![FAILURE]),
+        Some(REQUEST_IDENTITIES) => identities(who, binds).unwrap_or_else(|_| vec![FAILURE]),
         Some(SIGN_REQUEST) => sign_request(&msg[1..], who, binds, allow_forwarded),
         Some(EXTENSION) => {
             let mut r = Reader::new(&msg[1..]);
@@ -831,6 +1133,83 @@ pub fn selftest_binds() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adres_po_tochnym_argumentam() {
+        let a = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Путь с пробелом в значении опции — раньше адресом становился его хвост.
+        assert_eq!(dest_of_argv(&a(&["/usr/bin/ssh", "-o", "Hostname=192.0.2.77", "-o",
+            "UserKnownHostsFile=\"/Users/user/.ssh/known_hosts\" \"/Users/user/.ssh/known_hosts2\"", "deploy@srv", "true"])),
+            "deploy@192.0.2.77");
+        assert_eq!(dest_of_argv(&a(&["ssh", "-o", "IdentityAgent=\"/Users/user/Library/Application Support/a.sock\"",
+            "-p", "2222", "root@10.0.0.1", "uptime"])), "root@10.0.0.1");
+        // Слитные флаги и `--` (так зовёт ssh программа scp).
+        assert_eq!(dest_of_argv(&a(&["ssh", "-x", "-oControlMaster=no", "-p22", "-l", "deploy", "--", "192.0.2.27", "sftp"])),
+            "deploy@192.0.2.27");
+        assert_eq!(dest_of_argv(&a(&["ssh", "-vvv", "-W", "[10.0.0.2]:22", "jump"])), "jump");
+        assert_eq!(dest_of_argv(&a(&["ssh"])), "");
+        // Так зовёт ssh приложение Claude: имя условное, адрес и логин — опциями.
+        assert_eq!(dest_of_argv(&a(&["/usr/bin/ssh", "-o", "Hostname=192.0.2.77", "-o", "CanonicalDomains=none",
+            "-l", "deploy", "-N", "-T", "-o", "ControlMaster=yes", "-o",
+            "UserKnownHostsFile=\"/Users/user/.ssh/known_hosts\" \"/Users/user/.ssh/known_hosts2\"", "claude-ssh-1"])),
+            "deploy@192.0.2.77");
+        assert_eq!(dest_of_argv(&a(&["ssh", "-l", "deploy", "192.0.2.27"])), "deploy@192.0.2.27");
+        // Логин в адресе сильнее -l.
+        assert_eq!(dest_of_argv(&a(&["ssh", "-l", "other", "root@10.0.0.1"])), "root@10.0.0.1");
+        assert_eq!(dest_of_argv(&a(&["ssh", "-oUser=deploy", "-o", "HostName 10.0.0.9", "srv"])), "deploy@10.0.0.9");
+    }
+
+    #[test]
+    fn agent_bez_otveta_vladeltsa_molchit() {
+        let mut m = std::collections::HashMap::new();
+        let who = "ai:Claude Code · OpsPortal";
+        assert_eq!(quiet_gate_in(&mut m, who, 1000), Gate::Pass(0));
+        assert_eq!(quiet_start_in(&mut m, who, 1000), 30);
+        assert_eq!(quiet_gate_in(&mut m, who, 1001), Gate::Quiet);
+        assert_eq!(quiet_gate_in(&mut m, who, 1029), Gate::Quiet);
+        // Другая программа не задета.
+        assert_eq!(quiet_gate_in(&mut m, "ai:Claude Code · Project", 1002), Gate::Pass(0));
+        // Срок вышел: спрашиваем снова и отдаём счёт отклонённых — в журнал.
+        assert_eq!(quiet_gate_in(&mut m, who, 1030), Gate::Pass(2));
+        // Не ответил опять — две минуты, потом по пять.
+        assert_eq!(quiet_start_in(&mut m, who, 1045), 120);
+        assert_eq!(quiet_gate_in(&mut m, who, 1100), Gate::Quiet);
+        assert_eq!(quiet_gate_in(&mut m, who, 1165), Gate::Pass(1));
+        assert_eq!(quiet_start_in(&mut m, who, 1180), 300);
+        assert_eq!(quiet_gate_in(&mut m, who, 1479), Gate::Quiet);
+        assert_eq!(quiet_gate_in(&mut m, who, 1480), Gate::Pass(1));
+        assert_eq!(quiet_start_in(&mut m, who, 1495), 300);
+    }
+
+    #[test]
+    fn kasanie_ili_pin() {
+        use std::time::Duration;
+        // Сброшенный PIN ключ отвергает сразу — спрашиваем PIN.
+        assert!(!waited_for_touch(Duration::from_millis(40)));
+        assert!(!waited_for_touch(Duration::from_secs(2)));
+        // Пятнадцать секунд ждал палец — PIN ни при чём.
+        assert!(waited_for_touch(Duration::from_secs(15)));
+        assert!(waited_for_touch(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn okno_pin_govorit_kto_i_kuda() {
+        assert_eq!(pin_ask_title("ai:Claude Code · Project", "deploy@192.0.2.77"),
+            "Вход по SSH на deploy@192.0.2.77 — Claude Code · Project. Ключ просит PIN заново");
+        assert_eq!(pin_ask_title("Терминал", ""), "Вход по SSH — Терминал. Ключ просит PIN заново");
+        assert_eq!(pin_ask_title("pid 4242", "root@10.0.0.1"),
+            "Вход по SSH на root@10.0.0.1 — программа на этом компьютере. Ключ просит PIN заново");
+    }
+
+    #[test]
+    fn kogda_vladelets_ne_otvetil() {
+        assert!(owner_absent("подпись в слоте 9A не прошла: authentication error — коснитесь ключа"));
+        assert!(owner_absent("signing in slot 9A failed: x — touch the key"));
+        assert!(owner_absent("PIN не введён — вход по SSH отменён"));
+        assert!(owner_absent("PIN not entered — the SSH login was cancelled"));
+        assert!(!owner_absent("PIN на этой сессии не вводился — сначала разблокируйте агент"));
+        assert!(!owner_absent("просят подписать чужим ключом"));
+    }
 
     #[test]
     fn kuda_idet_ssh() {

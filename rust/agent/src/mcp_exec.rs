@@ -259,6 +259,8 @@ pub fn refuse(cmd: &str) -> Option<String> {
                 "`pkill -f шаблон` совпадает и со строкой твоей же оболочки (в ней тот же шаблон) и убьёт её — найди номер `pgrep -af шаблон` и сними `kill НОМЕР`, или пиши шаблон как `'[a]pp-stand'`",
             _ => continue,
         };
+        // Это отказ xFloat, а не ошибка команды: она не запускалась.
+        crate::mcp::deny_mark();
         return Some(format!("Не запускаю: {why}. Долгое — через background=true и xfloat_job."));
     }
     None
@@ -475,14 +477,14 @@ pub fn started_text(id: u32, what: &str, limit: u64) -> Value {
 pub fn job_schema() -> Value {
     json!({
         "name": "xfloat_job",
-        "description": "Фоновые задачи xfloat_ssh (background=true): без id — список; с id — состояние и последние строки вывода; wait=N — дождаться конца до N секунд; stop=true — остановить. Задачи живут, пока открыто подключение. connections=true — постоянные ssh-соединения, close_connections=true — закрыть их.",
+        "description": "Фоновые задачи xfloat_ssh: без id — список; id — состояние и хвост вывода; wait — дождаться конца; stop — остановить. connections и close_connections — постоянные ssh-соединения.",
         "inputSchema": {"type": "object", "properties": {
             "id": {"type": "integer"},
-            "lines": {"type": "integer", "description": "Сколько последних строк вывода показать, по умолчанию 60"},
+            "lines": {"type": "integer", "description": "Сколько строк вывода, по умолчанию 60"},
             "stop": {"type": "boolean"},
-            "wait": {"type": "integer", "description": "Подождать конца задачи до N секунд (не больше 120) и только потом ответить — вместо частых опросов"},
-            "connections": {"type": "boolean", "description": "Показать постоянные ssh-соединения xFloat"},
-            "close_connections": {"type": "boolean", "description": "Закрыть все постоянные ssh-соединения (повисшее соединение; следующий вызов откроет заново)"},
+            "wait": {"type": "integer", "description": "Ждать конца до N секунд (до 120) — вместо частых опросов"},
+            "connections": {"type": "boolean", "description": "Показать постоянные ssh-соединения"},
+            "close_connections": {"type": "boolean", "description": "Закрыть их (повисло соединение); следующий вызов откроет заново"},
         }},
     })
 }

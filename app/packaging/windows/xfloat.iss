@@ -75,11 +75,10 @@ Source: "{#AgentDir}\xfloat-agentw.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Telegram-аккаунта (служба скажет об этом сама).
 Source: "{#TdDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#Root}\build\xfloat-pins.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-; Общий токен обновлений (только чтение релизов) — если задан в конвейере.
-Source: "{#Root}\build\update-token"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [InstallDelete]
 Type: files; Name: "{app}\xfloat-pins.txt"
+Type: files; Name: "{app}\update-token"
 
 [Icons]
 Name: "{autoprograms}\xFloat"; Filename: "{app}\xfloat.exe"

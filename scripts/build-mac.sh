@@ -29,17 +29,8 @@ LANG=en_US.UTF-8 flutter build macos --release
 
 echo "── укладываем агента и расширение в бандл ──"
 cp "$SRC/rust/target/release/agent" "$APP/Contents/MacOS/agent"
-# Общий токен обновлений (только чтение релизов) — как в пакетах Linux и
-# установщике Windows. Без него Мак проверял обновления лишь записью Vault
-# с ТОЧНЫМ именем «update-bot», а её у людей нет — проверка молча не
-# удавалась с августа по декабрь 2026.
-if [ -n "${XFLOAT_UPDATE_TOKEN:-}" ]; then
-  printf '%s\n' "$XFLOAT_UPDATE_TOKEN" > "$APP/Contents/Resources/update-token"
-  echo "  общий токен обновлений: положен (${#XFLOAT_UPDATE_TOKEN} символов)"
-else
-  rm -f "$APP/Contents/Resources/update-token"
-  echo "  ВНИМАНИЕ: XFLOAT_UPDATE_TOKEN не задан — Мак без записи Vault обновления не увидит"
-fi
+# Токена обновлений в сборке нет: выпуски публичные.
+rm -f "$APP/Contents/Resources/update-token"
 rm -rf "$APP/Contents/Resources/extension"
 cp -R "$SRC/extension" "$APP/Contents/Resources/extension"
 # Инструменты разработки в бандл не едут: обход панелей и стенд попапа

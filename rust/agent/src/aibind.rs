@@ -27,6 +27,13 @@ pub struct McpPeer {
     /// примета, а не пропуск: работает только вместе с именем, папкой и
     /// мёртвым прежним процессом.
     pub session: String,
+    /// Клиент за пусковой обёрткой (`disclaimer` приложения Claude) —
+    /// только вместе с `signer`.
+    pub root: Option<ProcId>,
+    /// Чем подписан этот клиент — «издатель/программа», если подпись цела
+    /// и издатель нам известен (codesign::agent_client). Пусто — не
+    /// проверено. Со слов процесса сюда не попадает ничего.
+    pub signer: String,
 }
 
 impl McpPeer {
@@ -64,6 +71,9 @@ pub enum Bind {
     /// Тот самый процесс (в том числе после exec в новую версию).
     Holder,
     Resume,
+    /// Второй процесс MCP того же живого клиента: держит доступ вместе с
+    /// первым, привязка не меняется.
+    Sibling,
     Reconnect,
     /// Чужой для этого доступа: только обычный запрос с PIN.
     Stranger,
@@ -93,8 +103,11 @@ pub fn judge(bound: Option<&McpPeer>, grant_who: &str, me: &McpPeer, holder_aliv
     }
     let same_client = b.parent.is_some() && b.parent == me.parent;
     let same_chat = !b.session.is_empty() && b.session == me.session;
-    if same_client || (!holder_alive && same_chat) {
+    let same_app = !b.signer.is_empty() && b.signer == me.signer;
+    if same_client || (!holder_alive && (same_chat || same_app)) {
         Bind::Resume
+    } else if same_app && b.root.is_some() && b.root == me.root {
+        Bind::Sibling
     } else if !holder_alive {
         Bind::Reconnect
     } else {
@@ -116,7 +129,53 @@ mod tests {
             cwd: cwd.into(),
             client: client.into(),
             session: String::new(),
+            root: None,
+            signer: String::new(),
         }
+    }
+
+    /// Процесс MCP приложения: над ним обёртка `launcher`, над ней — `root`.
+    fn signed(pid: i32, launcher: i32, root: i32, signer: &str) -> McpPeer {
+        McpPeer {
+            root: Some(ProcId { pid: root, start: 7 }),
+            signer: signer.into(),
+            ..peer(pid, pid as u64, launcher, "/", "local-agent-mode-xfloat")
+        }
+    }
+
+    #[test]
+    fn claude_perezapushchen_dostup_molcha() {
+        const APP: &str = "T/com.anthropic.claudefordesktop";
+        let holder = signed(10, 5, 2, APP);
+        let who = holder.who();
+        // Приложение перезапущено: всё дерево новое, подпись та же.
+        let again = signed(30, 29, 20, APP);
+        assert_eq!(judge(Some(&holder), &who, &again, false), Bind::Resume);
+        // Прежнее приложение ЖИВО, а это — другой экземпляр: чужой.
+        assert_eq!(judge(Some(&holder), &who, &again, true), Bind::Stranger);
+        for s in ["", "T/com.anthropic.claude-code"] {
+            assert_eq!(judge(Some(&holder), &who, &signed(30, 29, 20, s), false), Bind::Reconnect, "{s}");
+        }
+        // У прежнего подпись не проверена — пустое с пустым не совпадает.
+        let bare = signed(10, 5, 2, "");
+        assert_eq!(judge(Some(&bare), &who, &signed(30, 29, 20, ""), false), Bind::Reconnect);
+        // Папка или имя другие — подпись не помогает.
+        let mut other = again.clone();
+        other.cwd = "/tmp".into();
+        assert_eq!(judge(Some(&holder), &who, &other, false), Bind::Stranger);
+        let mut named = again.clone();
+        named.client = "Codex".into();
+        assert_eq!(judge(Some(&holder), &who, &named, false), Bind::Stranger);
+    }
+
+    #[test]
+    fn vtoroy_protsess_togo_zhe_prilozheniya() {
+        const APP: &str = "T/com.anthropic.claudefordesktop";
+        let holder = signed(10, 5, 2, APP);
+        // Своя обёртка, то же живое приложение.
+        assert_eq!(judge(Some(&holder), &holder.who(), &signed(11, 6, 2, APP), true), Bind::Sibling);
+        // Без проверенной подписи — чужой, пока первый жив.
+        assert_eq!(judge(Some(&holder), &holder.who(), &signed(11, 6, 2, ""), true), Bind::Stranger);
     }
 
     #[test]

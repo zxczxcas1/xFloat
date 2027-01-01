@@ -30,12 +30,14 @@ mod harden_ssh;
 mod launchd;
 mod mail;
 mod mail_ews;
+mod mail_html;
 mod mail_org;
 mod mcp;
 mod mcp_install;
 mod nmhost;
 mod openexport;
 mod os_login;
+mod pass;
 mod passkeys;
 mod people;
 mod peer;
@@ -61,6 +63,7 @@ mod sshkey;
 mod people_keys;
 mod telegram;
 mod tg_bot;
+mod tg_files;
 mod tg_fmt;
 mod tg_user;
 mod tokcheck;
@@ -115,8 +118,24 @@ fn local_stamp(ts: u64) -> String {
 }
 
 fn main() -> Result<()> {
-    let hard = harden::apply();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Помощник `Match exec` из блока xFloat в ~/.ssh/config: ssh зовёт
+    // его перед КАЖДЫМ подключением на этом компьютере. Секретов он не
+    // видит, поэтому — до замыкания памяти и прочей подготовки: быстрый
+    // выход, ни строки в stdout. Код выхода — ответ для ssh.
+    #[cfg(unix)]
+    if args.first().map(String::as_str) == Some("ssh-route") {
+        std::process::exit(mcp::route_cli(&args[1..]));
+    }
+    // Процессы с вендорской библиотекой Рутокена память не замыкают.
+    // mlockall(MCL_FUTURE) закрепляет и всё, что библиотека заведёт
+    // потом: её потоки, стеки, арены malloc, — и на Linux такой процесс
+    // упирается в RLIMIT_MEMLOCK и падает посреди разблокировки (на маке
+    // замок не включается вовсе, поэтому живая проверка там молчала).
+    // Помощник держит DEK доли секунды, Vault у него не бывает — цена
+    // меньше, чем у токена, который не открывается.
+    let vendor = matches!(args.first().map(String::as_str), Some("rt-helper" | "rutoken"));
+    let hard = harden::apply(!vendor);
     let machine = match args.first().map(String::as_str) {
         Some("rt-helper") => true,
         // MCP-сервер: stdout — JSON-RPC целиком.

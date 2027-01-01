@@ -686,7 +686,7 @@ pub struct Folder {
 fn special_of(attrs: &[String]) -> String {
     for a in attrs {
         let k = a.to_ascii_lowercase();
-        for s in ["drafts", "sent", "trash", "junk", "archive", "all", "flagged"] {
+        for s in ["drafts", "sent", "trash", "junk", "archive", "all", "flagged", "important"] {
             if k == s || k.ends_with(&format!("\\{s}")) || k.contains(&format!("\"\\\\{s}\"")) {
                 return s.to_string();
             }
@@ -726,6 +726,9 @@ pub(crate) fn special_folder(list: &[Folder], kind: &str) -> Option<String> {
         // Корзина — для «удалить»: письмо туда переезжает, а не стирается.
         "trash" => &["Trash", "[Gmail]/Trash", "[Gmail]/Корзина", "Deleted Items", "Deleted Messages", "Deleted",
                      "Удаленные", "Удалённые", "Корзина", "INBOX.Trash", "INBOX/Trash"],
+        "junk" => &["Junk", "Junk E-mail", "Junk Email", "Spam", "[Gmail]/Spam", "[Gmail]/Спам", "Спам",
+                    "Нежелательная почта", "INBOX.Junk", "INBOX.Spam"],
+        "archive" => &["Archive", "Archives", "Архив", "INBOX.Archive"],
         _ => &[],
     };
     for n in names {
@@ -734,6 +737,48 @@ pub(crate) fn special_folder(list: &[Folder], kind: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Роли папок, которыми агент может назвать папку вместо её имени на
+/// сервере: имена у каждого ящика свои («Sent Items», «Отправленные»,
+/// «[Gmail]/Черновики»), и угадать их без списка папок нельзя.
+pub const ROLES: &[&str] = &["inbox", "sent", "drafts", "trash", "junk", "archive"];
+
+/// Роль по слову агента — английская или привычное русское название.
+pub(crate) fn role_of(word: &str) -> Option<&'static str> {
+    Some(match word.trim().to_lowercase().as_str() {
+        "inbox" | "входящие" => "inbox",
+        "sent" | "отправленные" => "sent",
+        "drafts" | "черновики" => "drafts",
+        "trash" | "корзина" | "удаленные" | "удалённые" => "trash",
+        "junk" | "spam" | "спам" => "junk",
+        "archive" | "архив" => "archive",
+        _ => return None,
+    })
+}
+
+/// Настоящее имя папки по списку папок ящика: точное имя всегда главнее
+/// роли (папка «Sent» у Dovecot — это она сама), потом роль.
+pub(crate) fn folder_by_word(list: &[Folder], word: &str) -> Option<String> {
+    let w = word.trim();
+    if let Some(f) = list.iter().find(|f| f.name == w && !f.noselect) {
+        return Some(f.name.clone());
+    }
+    let role = role_of(w)?;
+    if role == "inbox" {
+        return Some("INBOX".into());
+    }
+    special_folder(list, role)
+        .or_else(|| list.iter().find(|f| f.name.to_lowercase() == w.to_lowercase() && !f.noselect).map(|f| f.name.clone()))
+}
+
+/// Роли ящика с настоящими именами — для статуса агента: «sent «Отправленные»».
+pub fn roles_words(list: &[Folder]) -> String {
+    ROLES.iter()
+        .filter(|r| **r != "inbox")
+        .filter_map(|r| special_folder(list, r).map(|n| format!("{r} «{n}»")))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // ───────────────────────────── поиск ─────────────────────────────
@@ -850,6 +895,10 @@ pub struct Header {
     pub subject: String,
     pub date: String,
     pub seen: bool,
+    /// Папка письма — только в поиске по всем папкам: чтобы прочитать
+    /// письмо, агенту нужны и uid, и папка.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub folder: String,
     /// Когда письмо пришло в ящик (unix, UTC): IMAP — INTERNALDATE,
     /// EWS — DateTimeReceived. 0 — неизвестно: правило «старше N часов»
     /// такое письмо не трогает. Наружу не уходит — там есть `date`.
@@ -890,6 +939,7 @@ pub fn summarize(uid: u32, raw_header: &[u8], seen: bool, internal: Option<Strin
         subject: m.subject().unwrap_or("").to_string(),
         date: m.date().map(|d| d.to_rfc3339()).or(internal).unwrap_or_default(),
         seen,
+        folder: String::new(),
         received,
     }
 }
@@ -984,6 +1034,81 @@ fn search(s: &mut Session, q: &Query) -> Result<(Vec<Header>, bool)> {
     }
 }
 
+/// Слово «искать во всех папках» в поле folder.
+pub const ALL_FOLDERS: &str = "*";
+
+pub(crate) fn is_all_folders(word: &str) -> bool {
+    matches!(word.trim().to_lowercase().as_str(), "*" | "all" | "все" | "везде")
+}
+
+/// Сколько папок обходит поиск по всему ящику: дальше — слишком долго.
+pub const ALL_FOLDERS_CAP: usize = 40;
+
+/// Папки для поиска по всему ящику: без служебных копий («Вся почта»,
+/// «Помеченные» — те же письма второй раз), без спама и корзины.
+pub(crate) fn folders_to_search(list: &[Folder]) -> (Vec<String>, usize) {
+    // У кого пометок нет (старый Exchange) — спам и корзина по имени.
+    let (junk, trash) = (special_folder(list, "junk"), special_folder(list, "trash"));
+    let all: Vec<String> = list.iter()
+        // «Вся почта», «Помеченные», «Важное» — те же письма второй раз.
+        .filter(|f| !f.noselect && !matches!(f.special.as_str(), "all" | "flagged" | "important" | "junk" | "trash"))
+        .filter(|f| junk.as_deref() != Some(f.name.as_str()) && trash.as_deref() != Some(f.name.as_str()))
+        .map(|f| f.name.clone())
+        .collect();
+    let extra = all.len().saturating_sub(ALL_FOLDERS_CAP);
+    (all.into_iter().take(ALL_FOLDERS_CAP).collect(), extra)
+}
+
+/// Свести найденное по папкам: новые первыми, не больше `limit`.
+pub(crate) fn merge_found(mut all: Vec<Header>, limit: usize) -> Vec<Header> {
+    all.sort_by(|a, b| b.received.cmp(&a.received).then_with(|| b.date.cmp(&a.date)));
+    all.truncate(limit);
+    all
+}
+
+/// Итог поиска по всему ящику.
+pub struct FoundAll {
+    pub list: Vec<Header>,
+    /// Сколько папок просмотрено и какие не открылись.
+    pub searched: usize,
+    pub failed: Vec<String>,
+    /// Папок сверх предела — их не смотрели.
+    pub extra: usize,
+    pub local: bool,
+}
+
+/// Поиск по всем папкам ящика одним входом.
+fn search_all(s: &mut Session, q: &Query) -> Result<FoundAll> {
+    let (names, extra) = folders_to_search(&list_folders(s)?);
+    let mut out = FoundAll { list: Vec::new(), searched: 0, failed: Vec::new(), extra, local: false };
+    for name in names {
+        let one = Query { folder: name.clone(), query: q.query.clone(), from: q.from.clone(),
+                          since: q.since.clone(), limit: q.limit };
+        match search(s, &one) {
+            Ok((mut list, local)) => {
+                for h in &mut list {
+                    h.folder = name.clone();
+                }
+                out.list.extend(list);
+                out.searched += 1;
+                out.local |= local;
+            }
+            Err(_) => out.failed.push(name),
+        }
+    }
+    out.list = merge_found(std::mem::take(&mut out.list), q.limit);
+    none_opened(&out)?;
+    Ok(out)
+}
+
+/// Не открылась ни одна папка — это сбой, а не «писем нет».
+pub(crate) fn none_opened(f: &FoundAll) -> Result<()> {
+    if f.searched == 0 && !f.failed.is_empty() {
+        bail!("{}", f2!("ни одна папка не открылась ({}) — поиска не было, повтори", "no folder opened ({}) — nothing was searched, try again", f.failed.len()));
+    }
+    Ok(())
+}
+
 // ───────────────────────────── чтение ─────────────────────────────
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -995,10 +1120,82 @@ pub struct Letter {
     pub subject: String,
     pub date: String,
     pub message_id: String,
+    /// Цепочка письма (References) — для ответа; агенту не показываем.
+    #[serde(skip)]
+    pub references: Vec<String>,
+    /// Куда просили отвечать (Reply-To) — тоже только для ответа.
+    #[serde(skip)]
+    pub reply_to: String,
     pub text: String,
     pub truncated: bool,
-    /// Вложения — только имя и размер: содержимое наружу не идёт.
+    /// Вложения — имя и размер; сами файлы — по просьбе (save_dir).
     pub attachments: Vec<Value>,
+}
+
+/// Что нужно от исходного письма, чтобы ответ лёг в ту же цепочку
+/// (RFC 5322 §3.6.4): его идентификатор, цепочка до него, тема и кому
+/// отвечать.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub in_reply_to: String,
+    pub references: String,
+    pub subject: String,
+    pub from: String,
+    /// Кому было исходное: ответ на СВОЁ письмо идёт им, а не себе.
+    pub to: String,
+}
+
+/// Идентификатор письма для заголовка. Он из чужого письма: пробел или
+/// перевод строки в нём дописал бы в наше письмо чужие заголовки.
+fn msg_id_clean(id: &str) -> Option<String> {
+    let t = id.trim().trim_start_matches('<').trim_end_matches('>');
+    if t.is_empty() || t.len() > 250 || !t.contains('@')
+        || t.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"')) {
+        return None;
+    }
+    Some(format!("<{t}>"))
+}
+
+/// Адреса из строки «Имя <a@b>, c@d» — только сами адреса: имя из чужого
+/// письма в поле «кому» не несём.
+pub(crate) fn emails_in(s: &str) -> String {
+    s.split([',', ';'])
+        .filter_map(|p| {
+            let p = p.trim();
+            let e = match (p.rfind('<'), p.rfind('>')) {
+                (Some(a), Some(b)) if a < b => &p[a + 1..b],
+                _ => p,
+            };
+            let e = e.trim();
+            (e.contains('@') && !e.chars().any(|c| c.is_whitespace() || c.is_control())).then(|| e.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// «Re: тема» — если тема ещё не ответная.
+pub(crate) fn re_subject(subject: &str) -> String {
+    let s: String = subject.chars().filter(|c| !c.is_control()).collect();
+    let s = s.trim();
+    let low = s.to_lowercase();
+    if low.starts_with("re:") || low.starts_with("ответ:") {
+        s.to_string()
+    } else {
+        format!("Re: {s}")
+    }
+}
+
+/// Собрать данные ответа из заголовков исходного письма.
+pub fn reply_from(message_id: &str, references: &[String], subject: &str, from: &str) -> Result<Reply> {
+    let id = msg_id_clean(message_id).ok_or_else(|| anyhow!(t2(
+        "у исходного письма нет Message-ID — ответ к цепочке не привязать; напиши письмо без reply_to_uid",
+        "the original message has no Message-ID — the reply cannot be threaded; write it without reply_to_uid")))?;
+    let mut refs: Vec<String> = references.iter().filter_map(|r| msg_id_clean(r)).filter(|r| r != &id).collect();
+    // Длинную цепочку режем с начала: важны последние письма.
+    let keep = refs.len().saturating_sub(20);
+    let mut refs = refs.split_off(keep);
+    refs.push(id.clone());
+    Ok(Reply { in_reply_to: id, references: refs.join(" "), subject: subject.to_string(), from: emails_in(from), to: String::new() })
 }
 
 pub(crate) fn cap_text(s: &str, cap: usize) -> (String, bool) {
@@ -1049,6 +1246,8 @@ pub fn render(uid: u32, raw: &[u8], cut_on_server: bool) -> Letter {
         subject: m.subject().unwrap_or("").to_string(),
         date: m.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
         message_id: m.message_id().unwrap_or("").to_string(),
+        references: refs_of(m.references()),
+        reply_to: addrs(m.reply_to()),
         text,
         truncated: t || cut_on_server,
         attachments: m
@@ -1056,6 +1255,33 @@ pub fn render(uid: u32, raw: &[u8], cut_on_server: bool) -> Letter {
             .map(|p| json!({"name": p.attachment_name().unwrap_or(""), "size": p.contents().len()}))
             .collect(),
     }
+}
+
+fn refs_of(v: &mail_parser::HeaderValue) -> Vec<String> {
+    match v {
+        mail_parser::HeaderValue::Text(t) => vec![t.to_string()],
+        mail_parser::HeaderValue::TextList(l) => l.iter().map(|x| x.to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Заголовки исходного письма для ответа — без тела.
+fn reply_meta(s: &mut Session, folder: &str, uid: u32) -> Result<Reply> {
+    s.examine(mutf7_encode(folder))
+        .map_err(|e| anyhow!(f2!("папка «{folder}» не открылась: {e}", "folder \"{folder}\" did not open: {e}")))?;
+    let fs = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER])").map_err(imap_err)?;
+    let f = fs.iter().find(|f| f.uid == Some(uid))
+        .ok_or_else(|| anyhow!(f2!("письма {uid} в папке «{folder}» нет", "there is no message {uid} in folder \"{folder}\"")))?;
+    let parser = mail_parser::MessageParser::default();
+    let m = parser.parse_headers(f.header().unwrap_or(b""))
+        .ok_or_else(|| anyhow!(t2("заголовки исходного письма не разобрать", "the original message headers cannot be parsed")))?;
+    let to = match m.reply_to() {
+        Some(a) if a.iter().next().is_some() => addrs(Some(a)),
+        _ => addrs(m.from()),
+    };
+    let mut r = reply_from(m.message_id().unwrap_or(""), &refs_of(m.references()), m.subject().unwrap_or(""), &to)?;
+    r.to = emails_in(&addrs(m.to()));
+    Ok(r)
 }
 
 fn read(s: &mut Session, folder: &str, uid: u32) -> Result<Letter> {
@@ -1071,6 +1297,110 @@ fn read(s: &mut Session, folder: &str, uid: u32) -> Result<Letter> {
     let raw = f.body().unwrap_or(b"");
     let cut = f.size.map(|n| n as usize > raw.len()).unwrap_or(false);
     Ok(render(uid, raw, cut))
+}
+
+/// Письмо с вложениями целиком, не больше этого: сверх — не качаем.
+const FULL_CAP: usize = 40 * 1024 * 1024;
+
+/// Вложения письма, которые просил агент, и те, что не отдали (с причиной).
+#[derive(Default)]
+pub struct Files {
+    pub got: Vec<FilePart>,
+    pub skipped: Vec<String>,
+}
+
+/// То ли это вложение, что просили: пусто — все, иначе имя без учёта регистра.
+pub(crate) fn file_wanted(want: &str, name: &str) -> bool {
+    let w = want.trim();
+    w.is_empty() || w.to_lowercase() == name.trim().to_lowercase()
+}
+
+/// Файл, который не отдать и поодиночке.
+pub(crate) fn too_big(name: &str) -> String {
+    f2!("{name} — больше 25 МБ, такие файлы xFloat не достаёт: попроси владельца", "{name} — over 25 MB, xFloat does not fetch such files: ask the owner")
+}
+
+/// Отобрать вложения под общий предел (25 МБ): что не влезло — в пропуски.
+pub(crate) fn pick_files(all: Vec<FilePart>, want: &str) -> Result<Files> {
+    let mut out = Files::default();
+    let mut total = 0usize;
+    let mut seen = false;
+    for f in all {
+        if !file_wanted(want, &f.name) {
+            continue;
+        }
+        seen = true;
+        if f.bytes.len() > ATTACH_CAP {
+            out.skipped.push(too_big(&f.name));
+            continue;
+        }
+        if total + f.bytes.len() > ATTACH_CAP || out.got.len() >= MAX_FILES {
+            out.skipped.push(f2!("{} — не влезло в 25 МБ за раз, запроси его отдельно по имени",
+                "{} — did not fit into 25 MB at once, ask for it separately by name", f.name));
+            continue;
+        }
+        total += f.bytes.len();
+        out.got.push(f);
+    }
+    if !seen && !want.trim().is_empty() {
+        bail!("{}", f2!("вложения «{}» в письме нет", "the message has no attachment \"{}\"", want.trim()));
+    }
+    Ok(out)
+}
+
+/// Письмо вместе с вложениями: ради файлов качаем его целиком.
+fn read_files(s: &mut Session, folder: &str, uid: u32, want: &str) -> Result<(Letter, Files)> {
+    s.examine(mutf7_encode(folder))
+        .map_err(|e| anyhow!(f2!("папка «{folder}» не открылась: {e}", "folder \"{folder}\" did not open: {e}")))?;
+    let none = || anyhow!(f2!("письма {uid} в папке «{folder}» нет", "there is no message {uid} in folder \"{folder}\""));
+    let size = s.uid_fetch(uid.to_string(), "(UID RFC822.SIZE)").map_err(imap_err)?
+        .iter().find(|f| f.uid == Some(uid)).ok_or_else(none)?.size.unwrap_or(0) as usize;
+    if size > FULL_CAP {
+        bail!("{}", f2!("письмо {} — больше 40 МБ, вложения из него не достаём",
+            "the message is {} — over 40 MB, its attachments are not fetched", size_words(size)));
+    }
+    let fs = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").map_err(imap_err)?;
+    let f = fs.iter().find(|f| f.uid == Some(uid)).ok_or_else(none)?;
+    let raw = f.body().unwrap_or(b"");
+    Ok((render(uid, raw, false), pick_files(files_in(raw), want)?))
+}
+
+/// Вложения разобранного письма. Имя — как в письме; вложенное письмо без
+/// имени получает «письмо.eml».
+pub(crate) fn files_in(raw: &[u8]) -> Vec<FilePart> {
+    use mail_parser::MimeHeaders;
+    let parser = mail_parser::MessageParser::default();
+    let Some(m) = parser.parse(raw) else { return Vec::new() };
+    m.attachments()
+        .map(|p| FilePart {
+            name: match p.attachment_name() {
+                Some(n) if !n.trim().is_empty() => n.to_string(),
+                _ if p.is_message() => "письмо.eml".to_string(),
+                _ => String::new(),
+            },
+            bytes: file_bytes(&m, p),
+        })
+        .collect()
+}
+
+/// Файл — байт в байт. Текстовые части (CSV, TXT, XML) разбор письма
+/// переводит в UTF-8, и выписка в windows-1251 превращалась бы в «����»:
+/// для них снимаем кодировку передачи с исходных байт сами.
+fn file_bytes(m: &mail_parser::Message, p: &mail_parser::MessagePart) -> Vec<u8> {
+    use mail_parser::{decoders, Encoding, PartType};
+    if matches!(p.body, PartType::Text(_) | PartType::Html(_)) {
+        if let Some(src) = m.raw_message.get(p.offset_body as usize..p.offset_end as usize) {
+            let made = match p.encoding {
+                Encoding::Base64 => decoders::base64::base64_decode(src),
+                Encoding::QuotedPrintable => decoders::quoted_printable::quoted_printable_decode(src),
+                Encoding::None => Some(src.to_vec()),
+            };
+            if let Some(b) = made {
+                return b;
+            }
+        }
+    }
+    p.contents().to_vec()
 }
 
 // ───────────────────────────── письмо наружу ─────────────────────────────
@@ -1100,9 +1430,117 @@ impl Draft {
     }
 }
 
+/// Файл-вложение письма.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilePart {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Оформление и вложения письма агента — рядом с `Draft`. Пустое — это
+/// обычное письмо простым текстом.
+#[derive(Clone, Debug, Default)]
+pub struct Extra {
+    /// HTML, прошедший `mail_html::check`.
+    pub html: Option<HtmlBody>,
+    pub html_text: String,
+    pub files: Vec<FilePart>,
+    /// Письмо — ответ: заголовки цепочки исходного письма.
+    pub reply: Option<Reply>,
+}
+
+impl Extra {
+    pub fn files(&self) -> Vec<(&str, &[u8])> {
+        self.files.iter().map(|f| (f.name.as_str(), f.bytes.as_slice())).collect()
+    }
+}
+
+/// Сколько файлов и байт во вложениях одного письма.
+pub const MAX_FILES: usize = 20;
+pub const ATTACH_CAP: usize = 25 * 1024 * 1024;
+
+/// Вложения из запроса: `attachments` — список `{name, data_b64}`
+/// (прежнее `attachment` — один такой же). Файлы читает процесс MCP с
+/// правами агента; служба чужих путей не открывает.
+pub fn files_of(req: &Value) -> Result<Vec<FilePart>, String> {
+    use base64::Engine;
+    let mut list: Vec<&Value> = Vec::new();
+    if let Some(a) = req.get("attachment").filter(|v| !v.is_null()) {
+        list.push(a);
+    }
+    match req.get("attachments") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(l)) => list.extend(l.iter()),
+        Some(_) => return Err(t2("вложения не разобрать", "the attachments cannot be decoded").into()),
+    }
+    if list.len() > MAX_FILES {
+        return Err(f2!("вложений больше {}", "more than {} attachments", MAX_FILES));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    let mut total = 0usize;
+    for a in list {
+        // Имя — только имя: без пути и управляющих знаков.
+        let name: String = a["name"].as_str().unwrap_or("").rsplit(['/', '\\']).next().unwrap_or("").chars()
+            .filter(|c| !c.is_control()).take(120).collect();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(a["data_b64"].as_str().unwrap_or(""))
+            .map_err(|_| t2("вложение не разобрать", "the attachment cannot be decoded").to_string())?;
+        if name.trim().is_empty() || bytes.is_empty() {
+            return Err(t2("у вложения нет имени или содержимого", "the attachment has no name or content").into());
+        }
+        total += bytes.len();
+        if total > ATTACH_CAP {
+            return Err(t2("вложения вместе больше 25 МБ", "the attachments are over 25 MB in total").into());
+        }
+        out.push(FilePart { name, bytes });
+    }
+    Ok(out)
+}
+
+/// Оформление и вложения из запроса. Без своего `text` простой текст
+/// письма берётся из HTML — в `d.text`.
+pub fn extra_of(req: &Value, d: &mut Draft) -> Result<Extra, String> {
+    let mut x = Extra { files: files_of(req)?, ..Default::default() };
+    let html = req.get("html").and_then(Value::as_str).unwrap_or("");
+    if !html.trim().is_empty() {
+        if html.len() > SEND_TEXT_CAP {
+            return Err(t2("текст письма слишком длинный", "the message text is too long").into());
+        }
+        x.html_text = crate::mail_html::check(html).map_err(|e| format!("{e:#}"))?;
+        x.html = Some(HtmlBody { html: html.to_string(), inline: Vec::new() });
+        if d.text.trim().is_empty() {
+            d.text = x.html_text.clone();
+        }
+    }
+    Ok(x)
+}
+
+/// Письмо агента целиком: адресаты, тема, текст, оформление, вложения.
+pub fn letter_of(req: &Value) -> Result<(Draft, Extra), String> {
+    let mut d = Draft::of(req);
+    let x = extra_of(req, &mut d)?;
+    Ok((d, x))
+}
+
+/// Размер словами: «840 Б», «84 КБ», «1,2 МБ».
+pub fn size_words(n: usize) -> String {
+    if n < 1024 {
+        return f2!("{n} Б", "{n} B");
+    }
+    if n < 1024 * 1024 {
+        let kb = n.div_ceil(1024);
+        return f2!("{kb} КБ", "{kb} KB");
+    }
+    let tenths = (n as u64 * 10).div_ceil(1024 * 1024);
+    f2!("{},{} МБ", "{}.{} MB", tenths / 10, tenths % 10)
+}
+
 pub fn compose(a: &Account, d: &Draft, need_to: bool) -> Result<lettre::Message> {
+    compose_plain(a, d, need_to, None)
+}
+
+fn compose_plain(a: &Account, d: &Draft, need_to: bool, reply: Option<&Reply>) -> Result<lettre::Message> {
     use lettre::message::header::ContentType;
-    head(a, d, need_to)?
+    head(a, d, need_to, reply)?
         .header(ContentType::TEXT_PLAIN)
         .body(d.text.replace("\r\n", "\n"))
         .map_err(|e| anyhow!(f2!("письмо не собралось: {e}", "the message could not be built: {e}")))
@@ -1110,7 +1548,7 @@ pub fn compose(a: &Account, d: &Draft, need_to: bool) -> Result<lettre::Message>
 
 /// Заголовки письма (от кого, кому, тема, Message-ID) с проверками —
 /// общие для простого письма и письма с вложением.
-fn head(a: &Account, d: &Draft, need_to: bool) -> Result<lettre::message::MessageBuilder> {
+fn head(a: &Account, d: &Draft, need_to: bool, reply: Option<&Reply>) -> Result<lettre::message::MessageBuilder> {
     let to = rcpts(&d.to)?;
     let cc = rcpts(&d.cc)?;
     if need_to && to.is_empty() {
@@ -1150,6 +1588,10 @@ fn head(a: &Account, d: &Draft, need_to: bool) -> Result<lettre::message::Messag
     for m in cc {
         b = b.cc(m);
     }
+    // Ответ: по этим двум заголовкам почтовики кладут письмо в цепочку.
+    if let Some(r) = reply {
+        b = b.in_reply_to(r.in_reply_to.clone()).references(r.references.clone());
+    }
     Ok(b)
 }
 
@@ -1176,48 +1618,67 @@ pub fn compose_with(a: &Account, d: &Draft, attach: Option<(&str, &[u8])>) -> Re
     compose_rich(a, d, None, attach)
 }
 
-/// То же с HTML. Строение:
-/// mixed( related( alternative(текст, html), картинки ), вложение ) —
-/// без вложения внешнего mixed нет, без картинок нет related.
+/// То же с HTML — письмо «Поделиться» с одним файлом.
 pub fn compose_rich(a: &Account, d: &Draft, html: Option<&HtmlBody>, attach: Option<(&str, &[u8])>)
     -> Result<lettre::Message> {
-    use lettre::message::header::ContentType;
-    use lettre::message::{Attachment, MultiPart, SinglePart};
+    compose_all(a, d, true, html, attach.as_slice())
+}
+
+/// Единственный сборщик писем с оформлением и вложениями. Строение:
+/// mixed( related( alternative(текст, html), картинки ), файлы… ) —
+/// без файлов внешнего mixed нет, без картинок нет related, без HTML на
+/// месте alternative простой текст. Без HTML и файлов — обычное письмо.
+pub fn compose_all(a: &Account, d: &Draft, need_to: bool, html: Option<&HtmlBody>, files: &[(&str, &[u8])])
+    -> Result<lettre::Message> {
+    compose_letter(a, d, need_to, html, files, None)
+}
+
+/// То же для письма агента: с заголовками цепочки, если это ответ.
+pub fn compose_letter(a: &Account, d: &Draft, need_to: bool, html: Option<&HtmlBody>, files: &[(&str, &[u8])],
+    reply: Option<&Reply>) -> Result<lettre::Message> {
+    use lettre::message::header::{ContentTransferEncoding, ContentType};
+    use lettre::message::{Attachment, Body, MultiPart, SinglePart};
     let bad = |e: &dyn std::fmt::Display| anyhow!(f2!("письмо не собралось: {e}", "the message could not be built: {e}"));
-    let text = d.text.replace("\r\n", "\n");
-    let Some(h) = html else {
-        let Some((name, bytes)) = attach else {
-            return compose(a, d, true);
-        };
-        let bin = ContentType::parse("application/octet-stream").map_err(|e| bad(&e))?;
-        return head(a, d, true)?
-            .multipart(MultiPart::mixed()
-                .singlepart(SinglePart::plain(text))
-                .singlepart(Attachment::new(name.to_string()).body(bytes.to_vec(), bin)))
-            .map_err(|e| bad(&e));
-    };
-    if h.html.len() > SEND_TEXT_CAP {
-        bail!("{}", t2("текст письма слишком длинный", "the message text is too long"));
+    if html.is_none() && files.is_empty() {
+        return compose_plain(a, d, need_to, reply);
     }
-    let alt = MultiPart::alternative_plain_html(text, h.html.clone());
-    let body = if h.inline.is_empty() {
-        alt
-    } else {
-        let mut rel = MultiPart::related().multipart(alt);
-        for i in &h.inline {
-            let ct = ContentType::parse(&i.mime).map_err(|e| bad(&e))?;
-            rel = rel.singlepart(Attachment::new_inline_with_name(i.cid.clone(), i.name.clone()).body(i.bytes.clone(), ct));
+    let text = d.text.replace("\r\n", "\n");
+    let body = match html {
+        None => None,
+        Some(h) => {
+            if h.html.len() > SEND_TEXT_CAP {
+                bail!("{}", t2("текст письма слишком длинный", "the message text is too long"));
+            }
+            let alt = MultiPart::alternative_plain_html(text.clone(), h.html.clone());
+            Some(if h.inline.is_empty() {
+                alt
+            } else {
+                let mut rel = MultiPart::related().multipart(alt);
+                for i in &h.inline {
+                    let ct = ContentType::parse(&i.mime).map_err(|e| bad(&e))?;
+                    rel = rel.singlepart(Attachment::new_inline_with_name(i.cid.clone(), i.name.clone()).body(i.bytes.clone(), ct));
+                }
+                rel
+            })
         }
-        rel
     };
-    let body = match attach {
-        Some((name, bytes)) => {
-            let bin = ContentType::parse("application/octet-stream").map_err(|e| bad(&e))?;
-            MultiPart::mixed().multipart(body).singlepart(Attachment::new(name.to_string()).body(bytes.to_vec(), bin))
-        }
-        None => body,
+    if files.is_empty() {
+        let body = body.expect("без файлов сюда приходят только с HTML");
+        return head(a, d, need_to, reply)?.multipart(body).map_err(|e| bad(&e));
+    }
+    let mut mixed = match body {
+        Some(b) => MultiPart::mixed().multipart(b),
+        None => MultiPart::mixed().singlepart(SinglePart::plain(text)),
     };
-    head(a, d, true)?.multipart(body).map_err(|e| bad(&e))
+    for (name, bytes) in files {
+        let ct = ContentType::parse(crate::google_api::mime_by_name(name)).map_err(|e| bad(&e))?;
+        // Всегда base64: текстовый файл в «7bit» сервер по дороге правит
+        // (переводы строк), а вложение должно дойти байт в байт.
+        let body = Body::new_with_encoding(bytes.to_vec(), ContentTransferEncoding::Base64)
+            .map_err(|_| bad(&"base64"))?;
+        mixed = mixed.singlepart(Attachment::new(name.to_string()).body(body, ct));
+    }
+    head(a, d, need_to, reply)?.multipart(mixed).map_err(|e| bad(&e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1248,15 +1709,81 @@ pub fn share_check(host: &dyn Host, key: &str, to: &str, agent: Option<&str>) ->
     Ok(a)
 }
 
+/// Сколько знаков просьбы показывает окно (`daemon::ai_confirm`).
+const PREVIEW_CAP: usize = 600;
+
+#[allow(dead_code)] // простое письмо без оформления — вход для проверок
 pub fn send_preview(a: &Account, d: &Draft) -> String {
-    let body: String = d.text.chars().take(600).collect();
-    let more = if d.text.chars().count() > 600 { "…" } else { "" };
-    let mut s = f2!("Отправить письмо от {}\nКому: {}", "Send a message from {}\nTo: {}", a.email, d.to.trim());
+    send_preview_rich(a, d, &Extra::default())
+}
+
+/// То же для письма с оформлением и вложениями. Вложения — выше текста:
+/// окно показывает первые 600 знаков, и имена файлов не должны уехать
+/// под обрез. Текст письма с HTML берётся из самого HTML (его и увидит
+/// получатель), а не из `text` рядом.
+pub fn send_preview_rich(a: &Account, d: &Draft, x: &Extra) -> String {
+    let mut s = f2!("Отправить письмо от {}\nКому: {}", "Send a message from {}\nTo: {}", a.email, people_words(&d.to, 170));
     if !d.cc.trim().is_empty() {
-        s.push_str(&f2!("\nКопия: {}", "\nCc: {}", d.cc.trim()));
+        s.push_str(&f2!("\nКопия: {}", "\nCc: {}", people_words(&d.cc, 90)));
     }
-    s.push_str(&f2!("\nТема: {}\n\n{}{}", "\nSubject: {}\n\n{}{}", d.subject.trim(), body, more));
+    s.push_str(&f2!("\nТема: {}", "\nSubject: {}", short(d.subject.trim(), 120)));
+    if let Some(r) = &x.reply {
+        let about: String = r.subject.chars().filter(|c| !c.is_control()).take(80).collect();
+        s.push_str(&f2!("\nОтвет в переписке «{}»", "\nA reply in the thread \"{}\"", about.trim()));
+    }
+    if !x.files.is_empty() {
+        s.push_str(&f2!("\nВложения ({}, {}): {}", "\nAttachments ({}, {}): {}",
+            x.files.len(), size_words(x.files.iter().map(|f| f.bytes.len()).sum()), files_words(&x.files, 120, true)));
+    }
+    let src = if x.html.is_some() {
+        s.push_str(t2("\nС оформлением (HTML); ниже — его текст", "\nFormatted (HTML); its text is below"));
+        x.html_text.as_str()
+    } else {
+        d.text.as_str()
+    };
+    let room = PREVIEW_CAP.saturating_sub(s.chars().count() + 3).max(80);
+    let body: String = src.chars().take(room).collect();
+    let more = if src.chars().count() > room { "…" } else { "" };
+    s.push_str(&format!("\n\n{body}{more}"));
     s
+}
+
+/// Адресаты для окна подтверждения, не длиннее `cap`: что не влезло —
+/// «и ещё N». Иначе два десятка адресов вытеснили бы из окна и вложения,
+/// и сам текст письма.
+fn people_words(s: &str, cap: usize) -> String {
+    let all: Vec<&str> = s.split([',', ';']).map(str::trim).filter(|x| !x.is_empty()).collect();
+    let mut out = String::new();
+    for (i, x) in all.iter().enumerate() {
+        if i > 0 && out.chars().count() + x.chars().count() + 2 > cap {
+            out.push_str(&f2!(" и ещё {}", " and {} more", all.len() - i));
+            break;
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&short(x, cap));
+    }
+    out
+}
+
+/// Имена файлов через запятую (с размерами, если просят), не длиннее
+/// `cap` знаков: что не влезло — «и ещё N».
+pub fn files_words(files: &[FilePart], cap: usize, sizes: bool) -> String {
+    let mut out = String::new();
+    for (i, f) in files.iter().enumerate() {
+        let name = short(&f.name, 40);
+        let one = if sizes { format!("{name} ({})", size_words(f.bytes.len())) } else { name };
+        if i > 0 && out.chars().count() + one.chars().count() + 2 > cap {
+            out.push_str(&f2!(" и ещё {}", " and {} more", files.len() - i));
+            break;
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&one);
+    }
+    out
 }
 
 fn smtp(a: &Account, c: &Creds) -> Result<lettre::SmtpTransport> {
@@ -1286,9 +1813,53 @@ fn smtp_err(e: lettre::transport::smtp::Error) -> anyhow::Error {
     }
 }
 
-fn append(s: &mut Session, folder: &str, msg: &[u8], flags: Vec<imap::types::Flag<'static>>) -> Result<()> {
-    s.append(&mutf7_encode(folder), msg).flags(flags).finish().map_err(imap_err)?;
+/// Положить письмо в папку. uid нового письма — если сервер его сообщил
+/// (UIDPLUS, RFC 4315).
+fn append(s: &mut Session, folder: &str, msg: &[u8], flags: Vec<imap::types::Flag<'static>>) -> Result<Option<u32>> {
+    let done = s.append(&mutf7_encode(folder), msg).flags(flags).finish().map_err(imap_err)?;
+    // Тип элемента из imap-proto наружу не экспортируется — берём число
+    // из его Debug («Uid(42)» или «UidRange(42..=42)»), как и атрибуты папок.
+    Ok(done.uids.and_then(|l| l.first().and_then(|m| first_number(&format!("{m:?}")))))
+}
+
+/// Первое число в строке.
+pub(crate) fn first_number(s: &str) -> Option<u32> {
+    let digits: String = s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// uid только что положенного письма по его Message-ID — для серверов,
+/// которые uid при добавлении не сообщают.
+fn uid_by_message_id(s: &mut Session, folder: &str, mid: &str) -> Option<u32> {
+    if mid.is_empty() || mid.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    s.examine(mutf7_encode(folder)).ok()?;
+    s.uid_search(format!("HEADER Message-ID {}", imap_quote(mid))).ok()?.into_iter().max()
+}
+
+fn draft_to_trash(s: &mut Session, list: &[Folder], drafts: &str, old: u32) -> Result<()> {
+    let trash = special_folder(list, "trash")
+        .ok_or_else(|| anyhow!(t2("в ящике не нашлась корзина", "the mailbox has no trash folder")))?;
+    s.select(mutf7_encode(drafts)).map_err(imap_err)?;
+    if s.uid_search(format!("UID {old}")).map_err(imap_err)?.is_empty() {
+        bail!("{}", t2("в черновиках его уже нет — изменён, отправлен или убран", "it is no longer in drafts — edited, sent or removed"));
+    }
+    let caps = s.capabilities().map_err(imap_err)?;
+    let (mv, plus) = (caps.has_str("MOVE"), caps.has_str("UIDPLUS"));
+    drop(caps);
+    for cmd in crate::mail_org::imap_move_cmds(&[old], &trash, mv, plus) {
+        s.run_command_and_check_ok(&cmd).map_err(imap_err)?;
+    }
     Ok(())
+}
+
+/// uid одной строкой — ключ для «свой ли это черновик».
+pub fn uid_key(u: &Uid) -> String {
+    match u {
+        Uid::Num(n) => n.to_string(),
+        Uid::Ews(s) => s.clone(),
+    }
 }
 
 // ─────────────────────────── шлюз для службы ───────────────────────────
@@ -1307,6 +1878,23 @@ pub trait Host {
     fn gate(&self, agent: &str, item: &str) -> Result<(), String>;
     fn confirm(&self, agent: &str, text: &str) -> bool;
     fn audit(&self, ev: &str, target: &str, ok: bool, detail: &str);
+    /// Список папок ящика, запомненный с прошлого обращения: по нему роль
+    /// папки (sent, drafts…) переводится в имя без лишнего входа в ящик.
+    fn folders_known(&self, _id: &str) -> Option<Vec<Folder>> {
+        None
+    }
+    fn folders_remember(&self, _id: &str, _list: &[Folder]) {}
+    fn draft_remember(&self, _account: &str, _uid: &Uid, _mark: &str) {}
+    fn draft_forget(&self, _account: &str, _uid: &Uid) {}
+    /// Метка версии своего черновика; `None` — черновик не наш.
+    fn draft_known(&self, _account: &str, _uid: &Uid) -> Option<String> {
+        None
+    }
+    /// Открыт ли агенту весь ящик — тихая проба: в журнал и в отметку
+    /// «отказ» она не идёт, решает по-прежнему `gate` на самом действии.
+    fn whole_mailbox(&self, agent: &str, a: &Account) -> bool {
+        self.gate(agent, &gate_item(a, GATE_ALL)).is_ok()
+    }
 }
 
 pub(crate) fn fail(e: impl std::fmt::Display) -> Value {
@@ -1336,6 +1924,46 @@ pub(crate) fn account_of(host: &dyn Host, key: &str) -> Result<Account, Value> {
     })
 }
 
+/// Ящик для агента: не назван, а настроен один — он и есть. Несколько —
+/// просим назвать и показываем, какие есть.
+pub(crate) fn account_for_agent(host: &dyn Host, key: &str) -> Result<Account, Value> {
+    if !key.trim().is_empty() {
+        return account_of(host, key);
+    }
+    let mut list = host.accounts();
+    match list.len() {
+        0 => account_of(host, key),
+        1 => Ok(list.remove(0)),
+        _ => {
+            let known = list.iter().map(|a| format!("{} ({})", a.id, a.email)).collect::<Vec<_>>().join(", ");
+            Err(fail(f2!("ящиков несколько — назови нужный в account: {known}",
+                         "there are several mailboxes — name one in account: {known}")))
+        }
+    }
+}
+
+pub(crate) fn folder_for_agent(host: &dyn Host, a: &Account, agent: &str, word: &str) -> Result<String, Value> {
+    let w = word.trim();
+    if w.is_empty() || w.eq_ignore_ascii_case("inbox") {
+        return Ok("INBOX".into());
+    }
+    let Some(role) = role_of(w) else { return Ok(w.to_string()) };
+    if role == "inbox" {
+        return Ok("INBOX".into());
+    }
+    if !host.whole_mailbox(agent, a) {
+        return Ok(w.to_string());
+    }
+    if let Some(n) = host.folders_known(&a.id).and_then(|l| folder_by_word(&l, w)) {
+        return Ok(n);
+    }
+    // В памяти нет или там такой папки нет (её могли завести) — спросим ящик.
+    let list = do_folders(host, a)?;
+    folder_by_word(&list, w).ok_or_else(|| fail(f2!(
+        "в ящике «{}» нет папки с ролью {role}; имена папок — xfloat_mail_folders",
+        "mailbox \"{}\" has no {role} folder; folder names — xfloat_mail_folders", a.id)))
+}
+
 pub(crate) fn short(s: &str, n: usize) -> String {
     let t: String = s.chars().take(n).collect();
     if s.chars().count() > n { format!("{t}…") } else { t }
@@ -1357,6 +1985,12 @@ fn with_ews<T>(host: &dyn Host, a: &Account, f: impl FnOnce(&Creds) -> Result<T>
 }
 
 fn do_folders(host: &dyn Host, a: &Account) -> Result<Vec<Folder>, Value> {
+    let list = do_folders_raw(host, a)?;
+    host.folders_remember(&a.id, &list);
+    Ok(list)
+}
+
+fn do_folders_raw(host: &dyn Host, a: &Account) -> Result<Vec<Folder>, Value> {
     if crate::mail_ews::is_ews(a) {
         return with_ews(host, a, |c| crate::mail_ews::folders(a, c));
     }
@@ -1367,6 +2001,19 @@ fn do_search(host: &dyn Host, a: &Account, q: &Query) -> Value {
     // Условия проверяем до пароля: кривой запрос не стоит касания ключа.
     if let Err(e) = criteria(&q.query, &q.from, &q.since) {
         return fail_any(e);
+    }
+    if q.folder == ALL_FOLDERS {
+        let r = if crate::mail_ews::is_ews(a) {
+            with_ews(host, a, |c| crate::mail_ews::search_all(a, c, q))
+        } else {
+            with_imap(host, a, |s| search_all(s, q))
+        };
+        return match r {
+            Ok(f) => json!({"ok": true, "account": a.id, "folder": ALL_FOLDERS, "messages": f.list,
+                "local_filter": f.local, "folders_searched": f.searched, "folders_failed": f.failed,
+                "folders_extra": f.extra}),
+            Err(v) => v,
+        };
     }
     let r = if crate::mail_ews::is_ews(a) {
         with_ews(host, a, |c| crate::mail_ews::search(a, c, q))
@@ -1380,20 +2027,45 @@ fn do_search(host: &dyn Host, a: &Account, q: &Query) -> Value {
     }
 }
 
-fn do_read(host: &dyn Host, a: &Account, folder: &str, uid: &Uid) -> Value {
-    let r = match (crate::mail_ews::is_ews(a), uid) {
-        (false, Uid::Num(n)) => with_imap(host, a, |s| read(s, folder, *n)),
-        (true, Uid::Ews(id)) => with_ews(host, a, |c| crate::mail_ews::read(a, c, folder, id)),
-        (false, Uid::Ews(_)) => Err(fail(t2("uid письма — число из поиска", "a message uid is the number from the search"))),
-        (true, Uid::Num(_)) => Err(fail(t2(
+/// Прочитать письмо. `files` — агент просит ещё и вложения (все или одно
+/// по имени): они уходят ему файлами, и журнал называет каждое.
+fn do_read(host: &dyn Host, a: &Account, folder: &str, uid: &Uid, files: Option<&str>) -> Value {
+    let r = match (crate::mail_ews::is_ews(a), uid, files) {
+        (false, Uid::Num(n), None) => with_imap(host, a, |s| read(s, folder, *n)).map(|l| (l, Files::default())),
+        (false, Uid::Num(n), Some(w)) => with_imap(host, a, |s| read_files(s, folder, *n, w)),
+        (true, Uid::Ews(id), None) => with_ews(host, a, |c| crate::mail_ews::read(a, c, folder, id)).map(|l| (l, Files::default())),
+        (true, Uid::Ews(id), Some(w)) => with_ews(host, a, |c| crate::mail_ews::read_files(a, c, folder, id, w)),
+        (false, Uid::Ews(_), _) => Err(fail(t2("uid письма — число из поиска", "a message uid is the number from the search"))),
+        (true, Uid::Num(_), _) => Err(fail(t2(
             "у ящика Exchange uid письма — строка из поиска, как есть",
             "an Exchange mailbox message uid is the string from the search, as is"))),
     };
     let tag = format!("{folder} #{}", uid.brief());
     match r {
-        Ok(l) => {
-            host.audit("mail_read", &a.id, true, &short(&format!("{tag}: {}", l.subject), 200));
-            json!({"ok": true, "account": a.id, "folder": folder, "message": l})
+        Ok((l, mut f)) => {
+            // Передачу паролей (.xfs) агенту не отдаём: фраза к ней могла
+            // прийти соседним письмом.
+            f.got.retain(|p| {
+                let sealed = crate::tg_files::is_transfer(&p.name, &p.bytes);
+                if sealed {
+                    f.skipped.push(crate::tg_files::transfer_refusal(&p.name));
+                }
+                !sealed
+            });
+            let mut detail = short(&format!("{tag}: {}", l.subject), 200);
+            if files.is_some() {
+                detail.push_str(&format!("; {} {}", t2("вложения агенту:", "attachments to the agent:"),
+                    if f.got.is_empty() { t2("нет", "none").to_string() } else { files_words(&f.got, 240, false) }));
+            }
+            host.audit("mail_read", &a.id, true, &detail);
+            let mut out = json!({"ok": true, "account": a.id, "folder": folder, "message": l});
+            if files.is_some() {
+                use base64::Engine;
+                let b64 = base64::engine::general_purpose::STANDARD;
+                out["files"] = f.got.iter().map(|p| json!({"name": p.name, "data_b64": b64.encode(&p.bytes)})).collect();
+                out["files_skipped"] = json!(f.skipped);
+            }
+            out
         }
         Err(v) => {
             host.audit("mail_read", &a.id, false, &tag);
@@ -1406,56 +2078,182 @@ fn draft_detail(d: &Draft) -> String {
     short(&format!("{} {}; {} {}", t2("кому:", "to:"), d.to.trim(), t2("тема:", "subject:"), d.subject.trim()), 200)
 }
 
-fn do_draft(host: &dyn Host, a: &Account, d: &Draft) -> Value {
-    let msg = match compose(a, d, false) {
+/// То же с именами вложений: что ушло файлами, в журнале видно; текста
+/// письма и содержимого файлов там нет.
+fn rich_detail(d: &Draft, x: &Extra) -> String {
+    let mut s = draft_detail(d);
+    if x.html.is_some() {
+        s.push_str("; HTML");
+    }
+    if !x.files.is_empty() {
+        s.push_str(&format!("; {} {}", t2("вложения:", "attachments:"), files_words(&x.files, 240, false)));
+    }
+    if x.reply.is_some() {
+        s.push_str(t2("; ответ в цепочке", "; a reply in the thread"));
+    }
+    s
+}
+
+/// Что вышло с черновиком в ящике.
+struct Drafted {
+    folder: String,
+    uid: Option<Uid>,
+    /// Метка версии нового черновика (Exchange).
+    mark: String,
+    /// Ответ лёг в цепочку.
+    threaded: bool,
+    /// Замена прежнего черновика: удалось ли убрать его в корзину.
+    replaced: Option<std::result::Result<(), String>>,
+}
+
+fn do_draft(host: &dyn Host, a: &Account, d: &Draft, x: &Extra, replace: Option<&(Uid, String)>) -> Value {
+    let files = x.files();
+    let msg = match compose_letter(a, d, false, x.html.as_ref(), &files, x.reply.as_ref()) {
         Ok(m) => m,
         Err(e) => return fail_any(e),
     };
     let r = if crate::mail_ews::is_ews(a) {
-        with_ews(host, a, |c| crate::mail_ews::draft(a, c, d))
+        with_ews(host, a, |c| {
+            let made = crate::mail_ews::draft_all(a, c, d, x.html.as_ref(), &files, x.reply.as_ref())?;
+            let replaced = replace.map(|(old, mark)| match old {
+                Uid::Ews(id) => crate::mail_ews::to_trash(a, c, id, mark).map_err(|e| format!("{e:#}")),
+                Uid::Num(_) => Err(t2("uid черновика Exchange — строка", "an Exchange draft uid is a string").to_string()),
+            });
+            let (uid, mark) = match made.id {
+                Some((id, key)) => (Some(Uid::Ews(id)), key),
+                None => (None, String::new()),
+            };
+            Ok(Drafted { folder: made.folder.unwrap_or_default(), uid, mark, threaded: made.threaded, replaced })
+        })
     } else {
         let raw = msg.formatted();
+        let mid = msg.headers().get_raw("Message-ID").unwrap_or("").trim().to_string();
         with_imap(host, a, |s| {
             let list = list_folders(s)?;
             let folder = special_folder(&list, "drafts")
                 .ok_or_else(|| anyhow!(t2("папка черновиков не найдена", "the drafts folder was not found")))?;
-            append(s, &folder, &raw, vec![imap::types::Flag::Draft, imap::types::Flag::Seen])?;
-            Ok(folder)
+            let uid = append(s, &folder, &raw, vec![imap::types::Flag::Draft, imap::types::Flag::Seen])?
+                .or_else(|| uid_by_message_id(s, &folder, &mid));
+            let replaced = replace.map(|(old, _)| match old {
+                Uid::Num(n) => draft_to_trash(s, &list, &folder, *n).map_err(|e| format!("{e:#}")),
+                Uid::Ews(_) => Err(t2("uid черновика — число", "a draft uid is a number").to_string()),
+            });
+            Ok(Drafted { folder, uid: uid.map(Uid::Num), mark: String::new(), threaded: true, replaced })
         })
     };
-    host.audit("mail_draft", &a.id, r.is_ok(), &draft_detail(d));
+    let mut detail = rich_detail(d, x);
+    if let Some((old, _)) = replace {
+        detail.push_str(&format!("; {} #{}", t2("вместо черновика", "replaces draft"), old.brief()));
+    }
+    host.audit("mail_draft", &a.id, r.is_ok(), &short(&detail, 480));
     match r {
-        Ok(folder) => json!({"ok": true, "account": a.id, "folder": folder}),
+        Ok(m) => {
+            if let Some(u) = &m.uid {
+                host.draft_remember(&a.id, u, &m.mark);
+            }
+            // Прежний забываем, только когда он убран: не вышло (сеть) —
+            // следующая замена уберёт и его.
+            if let (Some((old, _)), Some(Ok(()))) = (replace, &m.replaced) {
+                host.draft_forget(&a.id, old);
+            }
+            json!({"ok": true, "account": a.id, "folder": m.folder, "attachments": x.files.len(),
+                "uid": m.uid, "threaded": x.reply.as_ref().map(|_| m.threaded),
+                "replaced": m.replaced.as_ref().map(|r| r.is_ok()),
+                "replace_error": m.replaced.as_ref().and_then(|r| r.as_ref().err().cloned())})
+        }
         Err(v) => v,
     }
+}
+
+/// Письму агента нужна тема: у ответа она берётся от исходного письма.
+fn no_subject() -> Value {
+    fail(t2("нужна тема письма (subject); у ответа (reply_to_uid) она берётся от исходного письма",
+            "the message needs a subject; a reply (reply_to_uid) takes it from the original message"))
+}
+
+fn refused(host: &dyn Host, ev: &str, a: &Account, d: &Draft, x: &Extra, v: Value) -> Value {
+    let why = v.get("error").and_then(Value::as_str).unwrap_or("");
+    host.audit(ev, &a.id, false, &short(&format!("{} — {why}", rich_detail(d, x)), 480));
+    v
+}
+
+/// uid из поля запроса: число (или строка из цифр) — IMAP, иная строка — EWS.
+fn uid_at(req: &Value, key: &str) -> Option<Uid> {
+    uid_of(&json!({"uid": req.get(key).cloned().unwrap_or(Value::Null)}))
+}
+
+/// Письмо — ответ (`reply_to_uid`): берём у исходного заголовки цепочки,
+/// а тему и адресата — если агент их не назвал. Исходное письмо читается
+/// из папки `reply_folder` (по умолчанию входящие) через её шлюз.
+fn reply_into(host: &dyn Host, a: &Account, agent: &str, req: &Value, d: &mut Draft, x: &mut Extra)
+    -> std::result::Result<(), Value> {
+    if req.get("reply_to_uid").is_none_or(|v| v.is_null()) {
+        return Ok(());
+    }
+    let Some(uid) = uid_at(req, "reply_to_uid") else {
+        return Err(fail(t2("reply_to_uid — uid исходного письма из поиска", "reply_to_uid is the original message uid from the search")));
+    };
+    let folder = folder_for_agent(host, a, agent, req.get("reply_folder").and_then(Value::as_str).unwrap_or(""))?;
+    host.gate(agent, &gate_item(a, &folder)).map_err(fail)?;
+    let r = match (crate::mail_ews::is_ews(a), &uid) {
+        (false, Uid::Num(n)) => with_imap(host, a, |s| reply_meta(s, &folder, *n))?,
+        (true, Uid::Ews(id)) => with_ews(host, a, |c| crate::mail_ews::reply_meta(a, c, &folder, id))?,
+        _ => return Err(fail(t2("uid исходного письма передавай как в поиске", "pass the original message uid as in the search"))),
+    };
+    if d.subject.trim().is_empty() {
+        d.subject = re_subject(&r.subject);
+    }
+    if d.to.trim().is_empty() {
+        let own = r.from.trim().eq_ignore_ascii_case(a.email.trim());
+        d.to = if own && !r.to.is_empty() { r.to.clone() } else { r.from.clone() };
+    }
+    x.reply = Some(r);
+    Ok(())
+}
+
+fn replace_of(host: &dyn Host, a: &Account, req: &Value) -> std::result::Result<Option<(Uid, String)>, Value> {
+    if req.get("replace_uid").is_none_or(|v| v.is_null()) {
+        return Ok(None);
+    }
+    let Some(uid) = uid_at(req, "replace_uid") else {
+        return Err(fail(t2("replace_uid — uid черновика из ответа xfloat_mail_draft", "replace_uid is the draft uid from the xfloat_mail_draft answer")));
+    };
+    let Some(mark) = host.draft_known(&a.id, &uid) else {
+        return Err(fail(t2(
+            "заменить можно только черновик, который xFloat сам положил (uid из ответа xfloat_mail_draft, пока служба не перезапускалась). Сохрани новый без replace_uid — прежний уберёт владелец",
+            "only a draft that xFloat itself saved can be replaced (the uid from the xfloat_mail_draft answer, until the service restarts). Save a new one without replace_uid — the owner will remove the old one")));
+    };
+    Ok(Some((uid, mark)))
 }
 
 /// Отправка. Копию в «Отправленные» кладём сами там, где сервер этого
 /// не делает (Exchange по SMTP); её сбой отправку не отменяет. По EWS
 /// копию кладёт сам Exchange — той же командой, что отправляет.
-fn do_send(host: &dyn Host, a: &Account, d: &Draft, msg: lettre::Message) -> Value {
+fn do_send(host: &dyn Host, a: &Account, d: &Draft, x: &Extra, msg: lettre::Message) -> Value {
     use lettre::Transport;
+    let detail = rich_detail(d, x);
     let c = match host.creds(a) {
         Ok(c) => c,
         Err(v) => {
-            host.audit("mail_send", &a.id, false, &draft_detail(d));
+            host.audit("mail_send", &a.id, false, &detail);
             return v;
         }
     };
     if crate::mail_ews::is_ews(a) {
-        let r = crate::mail_ews::send(a, &c, d, save_sent(a), None);
-        host.audit("mail_send", &a.id, r.is_ok(), &draft_detail(d));
+        let r = crate::mail_ews::send_all(a, &c, d, save_sent(a), x.html.as_ref(), &x.files(), x.reply.as_ref());
+        host.audit("mail_send", &a.id, r.is_ok(), &detail);
         return match r {
-            Ok(copy) => json!({"ok": true, "account": a.id, "sent_copy": copy}),
+            Ok(m) => json!({"ok": true, "account": a.id, "sent_copy": m.folder,
+                "threaded": x.reply.as_ref().map(|_| m.threaded)}),
             Err(e) => fail_any(e),
         };
     }
     let sent = smtp(a, &c).and_then(|t| t.send(&msg).map_err(smtp_err));
     if let Err(e) = sent {
-        host.audit("mail_send", &a.id, false, &draft_detail(d));
+        host.audit("mail_send", &a.id, false, &detail);
         return fail_any(e);
     }
-    host.audit("mail_send", &a.id, true, &draft_detail(d));
+    host.audit("mail_send", &a.id, true, &detail);
     let mut copy = Value::Null;
     if save_sent(a) {
         let raw = msg.formatted();
@@ -1472,7 +2270,7 @@ fn do_send(host: &dyn Host, a: &Account, d: &Draft, msg: lettre::Message) -> Val
             Err(e) => json!({"error": format!("{e:#}")}),
         };
     }
-    json!({"ok": true, "account": a.id, "sent_copy": copy})
+    json!({"ok": true, "account": a.id, "sent_copy": copy, "threaded": x.reply.as_ref().map(|_| true)})
 }
 
 /// Почему не пустил сервер — с причиной, которую можно чинить. Закрытый
@@ -1658,16 +2456,16 @@ pub fn app_op(action: &str, req: &Value, host: &dyn Host) -> Value {
                 },
                 "mail_search" => do_search(host, &a, &Query::of(req)),
                 "mail_read" => match uid_of(req) {
-                    Some(uid) => do_read(host, &a, &folder_of(req), &uid),
+                    Some(uid) => do_read(host, &a, &folder_of(req), &uid, None),
                     None => fail("нужен uid"),
                 },
-                "mail_draft" => do_draft(host, &a, &Draft::of(req)),
+                "mail_draft" => do_draft(host, &a, &Draft::of(req), &Extra::default(), None),
                 "mail_folder_create" | "mail_move" | "mail_delete" | "mail_rules" | "mail_rule_save"
                 | "mail_rule_delete" | "mail_rules_run" => crate::mail_org::app_op(action, req, host, &a),
                 "mail_send" => {
                     let d = Draft::of(req);
                     match compose(&a, &d, true) {
-                        Ok(m) => do_send(host, &a, &d, m),
+                        Ok(m) => do_send(host, &a, &d, &Extra::default(), m),
                         Err(e) => fail_any(e),
                     }
                 }
@@ -1679,10 +2477,34 @@ pub fn app_op(action: &str, req: &Value, host: &dyn Host) -> Value {
 
 pub fn mcp_op(action: &str, req: &Value, agent: &str, host: &dyn Host) -> Value {
     let key = req.get("account").and_then(Value::as_str).unwrap_or("");
-    let a = match account_of(host, key) {
+    let a = match account_for_agent(host, key) {
         Ok(a) => a,
         Err(v) => return v,
     };
+    // Папки, названные ролью (sent, drafts, trash…), — в настоящие имена:
+    // дальше, в шлюзе и в журнале, везде идёт имя с сервера.
+    let mut named = req.clone();
+    let everywhere = action == "mcp_mail_search"
+        && is_all_folders(req.get("folder").and_then(Value::as_str).unwrap_or(""));
+    if everywhere {
+        named["folder"] = json!(ALL_FOLDERS);
+    } else if matches!(action, "mcp_mail_search" | "mcp_mail_read" | "mcp_mail_move" | "mcp_mail_delete") {
+        let word = req.get("folder").and_then(Value::as_str).unwrap_or("");
+        match folder_for_agent(host, &a, agent, word) {
+            Ok(n) => named["folder"] = json!(n),
+            Err(v) => return v,
+        }
+    }
+    // Куда перекладывать: роль — если такая папка есть; нет — слово идёт
+    // как имя (с create=true папка с этим именем будет заведена).
+    if action == "mcp_mail_move" {
+        if let Some(to) = req.get("to").and_then(Value::as_str).filter(|t| role_of(t).is_some()) {
+            if let Ok(n) = folder_for_agent(host, &a, agent, to) {
+                named["to"] = json!(n);
+            }
+        }
+    }
+    let req = &named;
     let gate = |folder: &str| host.gate(agent, &gate_item(&a, folder));
     match action {
         "mcp_mail_folders" => {
@@ -1699,8 +2521,14 @@ pub fn mcp_op(action: &str, req: &Value, agent: &str, host: &dyn Host) -> Value 
         }
         "mcp_mail_search" => {
             let q = Query::of(req);
-            if let Err(e) = gate(&q.folder) {
-                return fail(e);
+            // Поиск по всем папкам — тому, кому открыт весь ящик.
+            if let Err(e) = gate(if everywhere { GATE_ALL } else { &q.folder }) {
+                return fail(if everywhere {
+                    f2!("{e} — поиск по всем папкам даётся при доступе ко всему ящику; назови папку",
+                        "{e} — searching all folders needs access to the whole mailbox; name a folder")
+                } else {
+                    e
+                });
             }
             do_search(host, &a, &q)
         }
@@ -1711,35 +2539,75 @@ pub fn mcp_op(action: &str, req: &Value, agent: &str, host: &dyn Host) -> Value 
                 host.audit("mail_read", &a.id, false, &format!("{folder} #{}", uid.brief()));
                 return fail(e);
             }
-            do_read(host, &a, &folder, &uid)
+            // with_files — агент сохраняет вложения к себе (save_dir).
+            let want = req.get("with_files").and_then(Value::as_bool).unwrap_or(false)
+                .then(|| req.get("attachment").and_then(Value::as_str).unwrap_or(""));
+            do_read(host, &a, &folder, &uid, want)
         }
         "mcp_mail_draft" => {
-            let d = Draft::of(req);
-            if let Err(e) = compose(&a, &d, false) {
-                return fail_any(e);
+            let (mut d, mut x) = match letter_of(req) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            // Ответ и замена ходят в ящик — сначала право на черновики.
+            let wants = |k: &str| req.get(k).is_some_and(|v| !v.is_null());
+            if wants("reply_to_uid") || wants("replace_uid") {
+                if let Err(e) = gate(GATE_DRAFTS) {
+                    host.audit("mail_draft", &a.id, false, &rich_detail(&d, &x));
+                    return fail(e);
+                }
+            }
+            let no = |d: &Draft, x: &Extra, v: Value| refused(host, "mail_draft", &a, d, x, v);
+            let replace = match replace_of(host, &a, req) {
+                Ok(r) => r,
+                Err(v) => return no(&d, &x, v),
+            };
+            if let Err(v) = reply_into(host, &a, agent, req, &mut d, &mut x) {
+                return no(&d, &x, v);
+            }
+            if d.subject.trim().is_empty() {
+                return no(&d, &x, no_subject());
+            }
+            if let Err(e) = compose_letter(&a, &d, false, x.html.as_ref(), &x.files(), x.reply.as_ref()) {
+                return no(&d, &x, fail_any(e));
             }
             if let Err(e) = gate(GATE_DRAFTS) {
-                host.audit("mail_draft", &a.id, false, &draft_detail(&d));
+                host.audit("mail_draft", &a.id, false, &rich_detail(&d, &x));
                 return fail(e);
             }
-            do_draft(host, &a, &d)
+            do_draft(host, &a, &d, &x, replace.as_ref())
         }
         "mcp_mail_send" => {
-            let d = Draft::of(req);
-            let msg = match compose(&a, &d, true) {
+            let (mut d, mut x) = match letter_of(req) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            if req.get("reply_to_uid").is_some_and(|v| !v.is_null()) {
+                if let Err(e) = gate(GATE_SEND) {
+                    host.audit("mail_send", &a.id, false, &rich_detail(&d, &x));
+                    return fail(e);
+                }
+                if let Err(v) = reply_into(host, &a, agent, req, &mut d, &mut x) {
+                    return refused(host, "mail_send", &a, &d, &x, v);
+                }
+            }
+            if d.subject.trim().is_empty() {
+                return refused(host, "mail_send", &a, &d, &x, no_subject());
+            }
+            let msg = match compose_letter(&a, &d, true, x.html.as_ref(), &x.files(), x.reply.as_ref()) {
                 Ok(m) => m,
-                Err(e) => return fail_any(e),
+                Err(e) => return refused(host, "mail_send", &a, &d, &x, fail_any(e)),
             };
             if let Err(e) = gate(GATE_SEND) {
-                host.audit("mail_send", &a.id, false, &draft_detail(&d));
+                host.audit("mail_send", &a.id, false, &rich_detail(&d, &x));
                 return fail(e);
             }
-            if !host.confirm(agent, &send_preview(&a, &d)) {
+            if !host.confirm(agent, &send_preview_rich(&a, &d, &x)) {
                 host.audit("mail_send", &a.id, false,
-                    &short(&format!("{} {}", draft_detail(&d), t2("— владелец не подтвердил", "— the owner did not confirm")), 240));
+                    &short(&format!("{} {}", rich_detail(&d, &x), t2("— владелец не подтвердил", "— the owner did not confirm")), 480));
                 return fail(t2("владелец не подтвердил отправку", "the owner did not confirm sending"));
             }
-            do_send(host, &a, &d, msg)
+            do_send(host, &a, &d, &x, msg)
         }
         "mcp_mail_move" | "mcp_mail_delete" | "mcp_mail_rules" => crate::mail_org::mcp_op(action, req, agent, host, &a),
         _ => fail(format!("op: {action}")),
@@ -1749,6 +2617,29 @@ pub fn mcp_op(action: &str, req: &Value, agent: &str, host: &dyn Host) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Файл приходит байт в байт, в какой бы кодировке он ни был.
+    #[test]
+    fn tekstovoe_vlozhenie_bayt_v_bayt() {
+        use base64::Engine;
+        let csv: &[u8] = b"\xc8\xcd\xcd;\xd1\xf3\xec\xec\xe0\r\n123;45\r\n"; // «ИНН;Сумма», windows-1251
+        let b64 = base64::engine::general_purpose::STANDARD.encode(csv);
+        let qp: String = csv.iter().map(|b| format!("={b:02X}")).collect();
+        for (enc, body, ct) in [("base64", b64.as_str(), "text/csv"), ("base64", b64.as_str(), "text/csv; charset=windows-1251"),
+                                ("quoted-printable", qp.as_str(), "text/plain")] {
+            let raw = format!("From: a@example.com\r\nTo: b@example.com\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: {ct}\r\nContent-Transfer-Encoding: {enc}\r\nContent-Disposition: attachment; filename=\"v.csv\"\r\n\r\n{body}\r\n--B--\r\n");
+            let f = files_in(raw.as_bytes());
+            assert_eq!((f.len(), f[0].bytes.as_slice()), (1, csv), "{enc} {ct}");
+        }
+    }
+
+    #[test]
+    fn mnogo_adresatov_ne_vytesnyayut_pismo() {
+        let to: Vec<String> = (0..40).map(|i| format!("sotrudnik{i}@example.com")).collect();
+        let w = people_words(&to.join(", "), 170);
+        assert!(w.chars().count() < 200 && w.contains("и ещё") && w.starts_with("sotrudnik0@example.com, "), "{w}");
+        assert_eq!(people_words("a@example.com; b@example.com", 170), "a@example.com, b@example.com");
+    }
     use std::cell::RefCell;
 
     fn gmail() -> Account {
@@ -1975,13 +2866,25 @@ Content-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n--XX--\r\n";
         gates: RefCell<Vec<String>>,
         log: RefCell<Vec<(String, bool, String)>>,
         saved: RefCell<Option<Vec<Account>>>,
+        /// Список папок, который служба «помнит» с прошлого обращения.
+        folders: RefCell<Option<Vec<Folder>>>,
+        /// Черновики, которые xFloat положил сам (ящик, uid, метка версии).
+        drafts: RefCell<Vec<(String, String, String)>>,
     }
 
     impl Mock {
         fn new(allow: Vec<&'static str>, confirm: bool) -> Mock {
             Mock { allow, confirm, creds_asked: RefCell::new(0), confirms: RefCell::new(vec![]),
-                   gates: RefCell::new(vec![]), log: RefCell::new(vec![]), saved: RefCell::new(None) }
+                   gates: RefCell::new(vec![]), log: RefCell::new(vec![]), saved: RefCell::new(None),
+                   folders: RefCell::new(None), drafts: RefCell::new(vec![]) }
         }
+    }
+
+    /// Папки русского Exchange: имена свои, роли — по пометкам сервера.
+    fn ru_folders() -> Vec<Folder> {
+        let f = |name: &str, special: &str| Folder { name: name.into(), special: special.into(), noselect: false };
+        vec![f("INBOX", ""), f("Отправленные", "sent"), f("Черновики", "drafts"), f("Удаленные", "trash"),
+             f("Нежелательная почта", ""), f("Архив", ""), f("Счета", "")]
     }
 
     impl Host for Mock {
@@ -2010,6 +2913,275 @@ Content-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n--XX--\r\n";
         fn audit(&self, ev: &str, _target: &str, ok: bool, detail: &str) {
             self.log.borrow_mut().push((ev.to_string(), ok, detail.to_string()));
         }
+        fn folders_known(&self, _id: &str) -> Option<Vec<Folder>> {
+            self.folders.borrow().clone()
+        }
+        fn folders_remember(&self, _id: &str, list: &[Folder]) {
+            *self.folders.borrow_mut() = Some(list.to_vec());
+        }
+        // Проба «весь ящик» — тихая: в список обращений к шлюзу не идёт.
+        fn whole_mailbox(&self, _agent: &str, a: &Account) -> bool {
+            self.allow.contains(&gate_item(a, GATE_ALL).as_str())
+        }
+        fn draft_remember(&self, account: &str, uid: &Uid, mark: &str) {
+            self.drafts.borrow_mut().push((account.to_string(), uid_key(uid), mark.to_string()));
+        }
+        fn draft_forget(&self, account: &str, uid: &Uid) {
+            let key = uid_key(uid);
+            self.drafts.borrow_mut().retain(|(a, u, _)| !(a == account && u == &key));
+        }
+        fn draft_known(&self, account: &str, uid: &Uid) -> Option<String> {
+            let key = uid_key(uid);
+            self.drafts.borrow().iter().find(|(a, u, _)| a == account && u == &key).map(|(_, _, m)| m.clone())
+        }
+    }
+
+    #[test]
+    fn otvet_v_tsepochke() {
+        let r = reply_from("<m3@example.com>", &["m1@example.com".into(), "<m2@example.com>".into()],
+            "Счёт за декабрь", "Иван Петров <ivan@example.com>").unwrap();
+        assert_eq!(r.in_reply_to, "<m3@example.com>");
+        assert_eq!(r.references, "<m1@example.com> <m2@example.com> <m3@example.com>");
+        assert_eq!(r.from, "ivan@example.com", "имя из чужого письма в адресаты не несём");
+        // Без Message-ID цепочку не построить — говорим прямо.
+        assert!(reply_from("", &[], "x", "a@example.com").is_err());
+        // Подложенные заголовки: перевод строки и пробел в идентификаторе.
+        assert!(reply_from("<a@example.com>\r\nBcc: evil@example.com", &[], "x", "").is_err());
+        let r2 = reply_from("<ok@example.com>", &["<x@example.com>\r\nBcc: evil@example.com".into(), "bad id@example.com".into(),
+            "<ok@example.com>".into()], "x", "a@example.com\r\nBcc: evil@example.com, Пётр <p@example.com>").unwrap();
+        assert_eq!(r2.references, "<ok@example.com>", "плохие звенья выброшены, само письмо — один раз");
+        assert_eq!(r2.from, "p@example.com");
+        // Длинная цепочка: остаются последние письма.
+        let long: Vec<String> = (0..40).map(|i| format!("<n{i}@example.com>")).collect();
+        let r3 = reply_from("<last@example.com>", &long, "x", "").unwrap();
+        assert_eq!(r3.references.split(' ').count(), 21);
+        assert!(r3.references.starts_with("<n20@example.com>") && r3.references.ends_with("<last@example.com>"));
+
+        assert_eq!(re_subject("Счёт"), "Re: Счёт");
+        assert_eq!(re_subject("RE: Счёт"), "RE: Счёт");
+        assert_eq!(re_subject("Ответ: Счёт"), "Ответ: Счёт");
+        assert_eq!(re_subject("Счёт\r\nBcc: x@example.com"), "Re: СчётBcc: x@example.com", "без перевода строки");
+        assert_eq!(emails_in("a@example.com; Б <b@example.com>, просто текст"), "a@example.com, b@example.com");
+
+        // Письмо несёт оба заголовка — и простое, и с вложением.
+        let d = Draft { to: "ivan@example.com".into(), cc: String::new(), subject: "Re: Счёт".into(), text: "Принято".into() };
+        let raw = String::from_utf8(compose_letter(&gmail(), &d, true, None, &[], Some(&r)).unwrap().formatted()).unwrap();
+        assert!(raw.contains("In-Reply-To: <m3@example.com>\r\n"), "{raw}");
+        let refs: String = raw.split("\r\n").skip_while(|l| !l.starts_with("References:"))
+            .take_while(|l| l.starts_with("References:") || l.starts_with(' ')).collect::<Vec<_>>().join("");
+        assert!(refs.contains("<m1@example.com>") && refs.contains("<m3@example.com>"), "{raw}");
+        let raw = String::from_utf8(compose_letter(&gmail(), &d, true, None, &[("a.txt", b"hi")], Some(&r)).unwrap().formatted()).unwrap();
+        assert!(raw.contains("In-Reply-To: <m3@example.com>"));
+        // Обычное письмо этих заголовков не несёт.
+        let raw = String::from_utf8(compose_all(&gmail(), &d, true, None, &[]).unwrap().formatted()).unwrap();
+        assert!(!raw.contains("In-Reply-To") && !raw.contains("References"));
+        let x = Extra { reply: Some(r.clone()), ..Default::default() };
+        assert!(send_preview_rich(&gmail(), &d, &x).contains("\nОтвет в переписке «Счёт за декабрь»\n"));
+        assert!(!send_preview_rich(&gmail(), &d, &Extra::default()).contains("Ответ в переписке"));
+        assert!(rich_detail(&d, &x).ends_with("; ответ в цепочке"));
+    }
+
+    #[test]
+    fn zamena_tolko_svoego_chernovika() {
+        let m = Mock::new(vec!["gmail/#drafts"], false);
+        // uid не из наших — отказ, в ящик не ходили.
+        let r = mcp_op("mcp_mail_draft", &json!({"account": "gmail", "subject": "x", "text": "y", "replace_uid": 77}), "C", &m);
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("сам положил"), "{r}");
+        assert_eq!(*m.creds_asked.borrow(), 0);
+        // Свой — пропускаем дальше (тест упрётся в пароль: сети тут нет).
+        m.draft_remember("gmail", &Uid::Num(77), "CK1");
+        assert_eq!(m.draft_known("gmail", &Uid::Num(77)).as_deref(), Some("CK1"));
+        assert!(m.draft_known("gmail", &Uid::Num(78)).is_none());
+        assert!(m.draft_known("other", &Uid::Num(77)).is_none(), "черновик другого ящика — не наш");
+        let r = mcp_op("mcp_mail_draft", &json!({"account": "gmail", "subject": "x", "text": "y", "replace_uid": "77"}), "C", &m);
+        assert_eq!(r["error"], "нет пароля в тесте");
+        assert_eq!(*m.creds_asked.borrow(), 1);
+        assert!(m.log.borrow().last().unwrap().2.contains("вместо черновика #77"), "{:?}", m.log.borrow());
+        assert_eq!(replace_of(&m, &gmail(), &json!({"replace_uid": 77})).unwrap(), Some((Uid::Num(77), "CK1".to_string())));
+        m.draft_forget("gmail", &Uid::Num(77));
+        assert!(m.draft_known("gmail", &Uid::Num(77)).is_none());
+        assert_eq!(replace_of(&m, &gmail(), &json!({})).unwrap(), None);
+        assert!(replace_of(&m, &gmail(), &json!({"replace_uid": ""})).is_err());
+
+        // Письмо без темы (и не ответ) — отказ до ящика.
+        let r = mcp_op("mcp_mail_draft", &json!({"account": "gmail", "text": "y"}), "C", &m);
+        assert!(r["error"].as_str().unwrap().contains("нужна тема"), "{r}");
+        let r = mcp_op("mcp_mail_send", &json!({"account": "gmail", "to": "a@example.com", "text": "y"}), "C", &m);
+        assert!(r["error"].as_str().unwrap().contains("нужна тема"), "{r}");
+
+        // Без права на черновики ни ответ, ни замена в ящик не ходят.
+        let m = Mock::new(vec!["gmail/INBOX"], false);
+        for extra in [json!({"reply_to_uid": 5}), json!({"replace_uid": 5})] {
+            let mut req = json!({"account": "gmail", "subject": "x", "text": "y"});
+            req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert_eq!(mcp_op("mcp_mail_draft", &req, "C", &m)["ok"], false);
+        }
+        assert_eq!(*m.creds_asked.borrow(), 0);
+        // Ответ: исходное письмо читается через шлюз своей папки.
+        let m = Mock::new(vec!["gmail/#drafts"], false);
+        let r = mcp_op("mcp_mail_draft", &json!({"account": "gmail", "text": "y", "reply_to_uid": 5}), "C", &m);
+        assert_eq!(r["ok"], false);
+        assert_eq!(m.gates.borrow().last().unwrap(), "gmail/INBOX", "{:?}", m.gates.borrow());
+        assert_eq!(*m.creds_asked.borrow(), 0, "без доступа к папке исходное письмо не читаем");
+        let m = Mock::new(vec!["gmail/#send", "gmail/INBOX"], true);
+        let r = mcp_op("mcp_mail_send", &json!({"account": "gmail", "text": "y", "reply_to_uid": 5}), "C", &m);
+        assert_eq!(r["error"], "нет пароля в тесте", "дошли до чтения исходного письма");
+        assert!(m.confirms.borrow().is_empty(), "владельца не спрашиваем о письме, которое не собралось");
+    }
+
+    /// Вложения из письма: имена и байты как отправлены; одно по имени;
+    /// общий предел — 25 МБ за раз. Без доступа к папке — отказ.
+    #[test]
+    fn vlozheniya_iz_pisma() {
+        let d = Draft { to: "ivan@example.com".into(), cc: String::new(), subject: "Файлы".into(), text: "см. вложения".into() };
+        let raw = compose_all(&gmail(), &d, true, None, &[("отчёт.pdf", b"%PDF-1.7 fake"), ("data.csv", b"a;b\n1;2\n")])
+            .unwrap().formatted();
+        let all = files_in(&raw);
+        assert_eq!(all.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["отчёт.pdf", "data.csv"]);
+        assert_eq!(all[0].bytes, b"%PDF-1.7 fake");
+        assert_eq!(all[1].bytes, b"a;b\n1;2\n");
+        assert_eq!(render(1, &raw, false).attachments.len(), 2, "список письма — те же вложения");
+        let one = pick_files(all.clone(), "DATA.csv").unwrap();
+        assert_eq!(one.got.len(), 1);
+        assert_eq!(one.got[0].name, "data.csv");
+        assert!(format!("{:#}", pick_files(all.clone(), "нет.txt").err().unwrap()).contains("нет.txt"));
+        assert_eq!(pick_files(all, "").unwrap().got.len(), 2);
+        assert!(pick_files(Vec::new(), "").unwrap().got.is_empty(), "письмо без вложений — не ошибка");
+        // Сверх 25 МБ за раз не отдаём: лишнее — в пропуски, с подсказкой.
+        let big = |n: &str| FilePart { name: n.into(), bytes: vec![0u8; 13 * 1024 * 1024] };
+        let f = pick_files(vec![big("a.bin"), big("b.bin"), FilePart { name: "c.txt".into(), bytes: b"x".to_vec() }], "").unwrap();
+        assert_eq!(f.got.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["a.bin", "c.txt"]);
+        assert_eq!(f.skipped.len(), 1);
+        assert!(f.skipped[0].contains("b.bin"));
+
+        assert_eq!(first_number("Uid(42)"), Some(42));
+        assert_eq!(first_number("UidRange(7..=9)"), Some(7));
+        assert_eq!(first_number("нет"), None);
+
+        let m = Mock::new(vec!["gmail/Счета"], false);
+        let r = mcp_op("mcp_mail_read", &json!({"account": "gmail", "uid": 3, "with_files": true}), "C", &m);
+        assert_eq!(r["ok"], false);
+        assert_eq!(*m.creds_asked.borrow(), 0);
+    }
+
+    #[test]
+    fn papka_po_roli() {
+        let l = ru_folders();
+        assert_eq!(folder_by_word(&l, "sent").as_deref(), Some("Отправленные"));
+        assert_eq!(folder_by_word(&l, "Drafts").as_deref(), Some("Черновики"));
+        assert_eq!(folder_by_word(&l, "trash").as_deref(), Some("Удаленные"));
+        assert_eq!(folder_by_word(&l, "корзина").as_deref(), Some("Удаленные"));
+        assert_eq!(folder_by_word(&l, "spam").as_deref(), Some("Нежелательная почта"), "по привычному имени");
+        assert_eq!(folder_by_word(&l, "archive").as_deref(), Some("Архив"));
+        assert_eq!(folder_by_word(&l, "входящие").as_deref(), Some("INBOX"));
+        assert_eq!(folder_by_word(&l, "Счета").as_deref(), Some("Счета"), "обычная папка — как есть");
+        assert_eq!(folder_by_word(&l, "Нет такой"), None);
+        // Точное имя главнее роли: папка «Sent» — это она сама, даже если
+        // сервер пометил отправленными другую.
+        let f = |name: &str, special: &str| Folder { name: name.into(), special: special.into(), noselect: false };
+        let both = vec![f("INBOX", ""), f("Sent", ""), f("Sent Items", "sent")];
+        assert_eq!(folder_by_word(&both, "Sent").as_deref(), Some("Sent"));
+        assert_eq!(folder_by_word(&both, "sent").as_deref(), Some("Sent Items"), "роль — по пометке сервера");
+        assert_eq!(roles_words(&l), "sent «Отправленные», drafts «Черновики», trash «Удаленные», junk «Нежелательная почта», archive «Архив»");
+        assert_eq!(role_of("Inbox"), Some("inbox"));
+        assert_eq!(role_of("Счета"), None);
+    }
+
+    /// Роль переводится в имя до шлюза: шлюз, журнал и ответ видят имя с
+    /// сервера. Перевод — только тому, кому открыт весь ящик.
+    #[test]
+    fn rol_papki_v_zaprose_agenta() {
+        let m = Mock::new(vec!["gmail/*", "gmail/Отправленные", "gmail/Удаленные"], false);
+        *m.folders.borrow_mut() = Some(ru_folders());
+        let _ = mcp_op("mcp_mail_search", &json!({"account": "gmail", "folder": "sent"}), "C", &m);
+        assert_eq!(m.gates.borrow().last().unwrap(), "gmail/Отправленные");
+        let _ = mcp_op("mcp_mail_read", &json!({"account": "gmail", "folder": "Trash", "uid": 5}), "C", &m);
+        assert_eq!(m.gates.borrow().last().unwrap(), "gmail/Удаленные");
+        // Входящие — без списка папок вовсе.
+        let m = Mock::new(vec!["gmail/*", "gmail/INBOX"], false);
+        let _ = mcp_op("mcp_mail_search", &json!({"account": "gmail", "folder": "Inbox"}), "C", &m);
+        assert_eq!(m.gates.borrow().last().unwrap(), "gmail/INBOX");
+        assert_eq!(*m.creds_asked.borrow(), 1, "один вход — сам поиск, не список папок");
+        // Список неизвестен — спрашиваем ящик (в тесте пароля нет: отказ
+        // оттуда, а не молчаливая подмена имени).
+        let m = Mock::new(vec!["gmail/*"], false);
+        let r = mcp_op("mcp_mail_search", &json!({"account": "gmail", "folder": "sent"}), "C", &m);
+        assert_eq!(r["ok"], false);
+        assert_eq!(*m.creds_asked.borrow(), 1);
+        assert!(m.gates.borrow().is_empty(), "до шлюза по папке дело не дошло: {:?}", m.gates.borrow());
+        // В ящике нет такой роли — понятный отказ.
+        let m = Mock::new(vec!["gmail/*"], false);
+        *m.folders.borrow_mut() = Some(vec![Folder { name: "INBOX".into(), special: String::new(), noselect: false }]);
+        let r = mcp_op("mcp_mail_search", &json!({"account": "gmail", "folder": "archive"}), "C", &m);
+        assert_eq!(r["ok"], false);
+        // Доступ к отдельным папкам: слово идёт как есть, в ящик за списком
+        // не ходим — шлюз сверит имя буквально.
+        let m = Mock::new(vec!["gmail/Sent"], false);
+        *m.folders.borrow_mut() = Some(ru_folders());
+        let _ = mcp_op("mcp_mail_search", &json!({"account": "gmail", "folder": "Sent"}), "C", &m);
+        assert_eq!(m.gates.borrow().last().unwrap(), "gmail/Sent");
+    }
+
+    /// Поиск по всем папкам: без «Всей почты», спама и корзины; найденное
+    /// сводится по времени, у каждого письма — его папка.
+    #[test]
+    fn poisk_po_vsem_papkam() {
+        let f = |name: &str, special: &str| Folder { name: name.into(), special: special.into(), noselect: false };
+        let mut list = vec![f("INBOX", ""), f("[Gmail]/Вся почта", "all"), f("[Gmail]/Помеченные", "flagged"), f("[Gmail]/Важное", "important"),
+            f("[Gmail]/Спам", "junk"), f("[Gmail]/Корзина", "trash"), f("[Gmail]/Отправленные", "sent"),
+            f("[Gmail]/Черновики", "drafts"), f("Счета", "")];
+        list.push(Folder { name: "[Gmail]".into(), special: String::new(), noselect: true });
+        let (names, extra) = folders_to_search(&list);
+        assert_eq!(names, ["INBOX", "[Gmail]/Отправленные", "[Gmail]/Черновики", "Счета"]);
+        assert_eq!(extra, 0);
+        // Старый Exchange без пометок: спам и корзина — по привычным именам.
+        let ex = vec![f("INBOX", ""), f("Sent Items", ""), f("Deleted Items", ""), f("Junk E-mail", ""), f("Проекты", "")];
+        assert_eq!(folders_to_search(&ex).0, ["INBOX", "Sent Items", "Проекты"]);
+        // Папок больше предела — лишние не смотрим и говорим об этом.
+        let many: Vec<Folder> = (0..55).map(|i| f(&format!("Папка {i}"), "")).collect();
+        let (names, extra) = folders_to_search(&many);
+        assert_eq!((names.len(), extra), (ALL_FOLDERS_CAP, 15));
+        // Сведение: новые первыми, не больше предела.
+        let h = |folder: &str, received: i64| Header { folder: folder.into(), received, ..Default::default() };
+        let got = merge_found(vec![h("INBOX", 10), h("Sent", 30), h("INBOX", 20), h("Счета", 5)], 3);
+        assert_eq!(got.iter().map(|x| (x.folder.as_str(), x.received)).collect::<Vec<_>>(),
+            [("Sent", 30), ("INBOX", 20), ("INBOX", 10)]);
+        for w in ["*", "all", "ВСЕ", " везде "] {
+            assert!(is_all_folders(w), "{w}");
+        }
+        assert!(!is_all_folders("INBOX") && !is_all_folders(""));
+        // Папка письма уходит агенту только там, где она есть.
+        assert!(serde_json::to_string(&h("Sent", 1)).unwrap().contains("\"folder\":\"Sent\""));
+        assert!(!serde_json::to_string(&h("", 1)).unwrap().contains("folder"));
+        // Шлюз: поиск по всем папкам — только при доступе ко всему ящику.
+        let m = Mock::new(vec!["gmail/INBOX"], false);
+        let r = mcp_op("mcp_mail_search", &json!({"account": "gmail", "folder": "*"}), "C", &m);
+        assert_eq!(r["ok"], false);
+        assert_eq!(m.gates.borrow().last().unwrap(), "gmail/*");
+        assert_eq!(*m.creds_asked.borrow(), 0, "без доступа в ящик не ходим");
+        let m = Mock::new(vec!["gmail/*"], false);
+        let _ = mcp_op("mcp_mail_search", &json!({"account": "gmail", "folder": "все"}), "C", &m);
+        assert_eq!(*m.creds_asked.borrow(), 1);
+    }
+
+    /// Ящик один — агент может его не называть; несколько — просим назвать.
+    #[test]
+    fn yashchik_po_umolchaniyu() {
+        let m = Mock::new(vec!["gmail/INBOX"], false);
+        let _ = mcp_op("mcp_mail_search", &json!({}), "C", &m);
+        assert_eq!(m.gates.borrow().last().unwrap(), "gmail/INBOX", "единственный ящик и входящие");
+        let mut work = gmail();
+        work.id = "work".into();
+        work.email = "me@example.com".into();
+        *m.saved.borrow_mut() = Some(vec![gmail(), work]);
+        let r = mcp_op("mcp_mail_search", &json!({}), "C", &m);
+        assert_eq!(r["ok"], false);
+        let e = r["error"].as_str().unwrap();
+        assert!(e.contains("gmail (owner@gmail.com)") && e.contains("work (me@example.com)"), "{e}");
+        // Названный — как раньше.
+        let _ = mcp_op("mcp_mail_search", &json!({"account": "work"}), "C", &m);
+        assert_eq!(m.gates.borrow().last().unwrap(), "work/INBOX");
     }
 
     fn send_req() -> Value {
@@ -2128,6 +3300,166 @@ Content-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n--XX--\r\n";
         let d = Draft { to: "ivan@example.com".into(), cc: String::new(), subject: p.subject.clone(), text: p.text.clone() };
         let raw = String::from_utf8(compose_rich(&gmail(), &d, Some(&p.html), None).unwrap().formatted()).unwrap();
         assert!(!raw.contains("multipart/mixed") && raw.contains("multipart/related") && raw.contains("multipart/alternative"), "{raw}");
+    }
+
+    fn b64(b: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b)
+    }
+
+    const TABLE_HTML: &str = "<p>Добрый день, <b>Иван</b>!</p>\
+<table border=\"1\"><tr><th>Статья</th><th>Сумма</th></tr><tr><td>Аренда</td><td>120 000</td></tr></table>\
+<p>Подробности <a href=\"https://example.com/report\">в отчёте</a>.</p>";
+
+    fn rich_req() -> Value {
+        json!({"account": "gmail", "to": "ivan@example.com", "subject": "Отчёт за ноябрь", "html": TABLE_HTML,
+            "attachments": [
+                {"name": "отчёт.pdf", "data_b64": b64(b"%PDF-1.7 fake")},
+                {"name": "../../etc/данные.csv", "data_b64": b64(b"a;b\n1;2\n")},
+            ]})
+    }
+
+    /// Письмо агента с таблицей и двумя файлами: mixed( alternative(текст,
+    /// html), файл, файл ). Простой текст выведен из HTML, файлы доходят
+    /// байт в байт, имя — без пути.
+    #[test]
+    fn pismo_agenta_s_oformleniem_i_vlozheniyami() {
+        let (d, x) = letter_of(&rich_req()).unwrap();
+        assert!(d.text.contains("Статья | Сумма\nАренда | 120 000"), "текст из HTML: {}", d.text);
+        assert_eq!(x.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["отчёт.pdf", "данные.csv"]);
+        // Черновику адресат не обязателен.
+        let none = Draft { to: String::new(), ..Draft::of(&rich_req()) };
+        assert!(compose_all(&gmail(), &none, false, x.html.as_ref(), &x.files()).is_ok());
+        assert!(compose_all(&gmail(), &none, true, x.html.as_ref(), &x.files()).is_err());
+        let raw = compose_all(&gmail(), &d, true, x.html.as_ref(), &x.files()).unwrap().formatted();
+        let s = String::from_utf8(raw.clone()).unwrap();
+        let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}: {s}"));
+        assert!(at("multipart/mixed") < at("multipart/alternative"));
+        assert!(at("text/plain") < at("text/html") && at("text/html") < at("application/pdf"));
+        assert!(at("application/pdf") < at("text/csv"), "файлы — в порядке запроса");
+        assert!(!s.contains("multipart/related"), "картинок внутри нет");
+        let m = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert!(m.body_html(0).unwrap().contains("<table border=\"1\">"), "вёрстка как написана");
+        assert!(m.body_text(0).unwrap().contains("Аренда | 120 000"));
+        use mail_parser::MimeHeaders as _;
+        let att: Vec<_> = m.attachments().collect();
+        assert_eq!(att.len(), 2);
+        assert_eq!(att[0].attachment_name(), Some("отчёт.pdf"));
+        assert_eq!(att[0].contents(), b"%PDF-1.7 fake");
+        assert_eq!(att[1].contents(), b"a;b\n1;2\n", "текстовый файл не правится по дороге");
+        // Только файлы, без HTML: текст и вложения.
+        let plain = json!({"to": "ivan@example.com", "subject": "x", "text": "см. файл",
+            "attachment": {"name": "a.txt", "data_b64": b64(b"hello")}});
+        let (d, x) = letter_of(&plain).unwrap();
+        assert!(x.html.is_none() && x.files.len() == 1, "прежнее attachment — один файл");
+        let s = String::from_utf8(compose_all(&gmail(), &d, true, None, &x.files()).unwrap().formatted()).unwrap();
+        assert!(s.contains("multipart/mixed") && !s.contains("multipart/alternative") && s.contains("filename=\"a.txt\""), "{s}");
+        // Обычное письмо — как раньше: одна текстовая часть.
+        let (d, x) = letter_of(&send_req()).unwrap();
+        assert!(x.html.is_none() && x.files.is_empty());
+        let s = String::from_utf8(compose_all(&gmail(), &d, true, None, &[]).unwrap().formatted()).unwrap();
+        assert!(!s.contains("multipart/") && s.contains("text/plain"), "{s}");
+    }
+
+    #[test]
+    fn plohoy_html_i_vlozheniya_otkaz_do_shlyuza() {
+        let m = Mock::new(vec!["gmail/#send", "gmail/#drafts"], true);
+        let mut bad = rich_req();
+        bad["html"] = json!("<p>x</p><script>alert(1)</script>");
+        for op in ["mcp_mail_send", "mcp_mail_draft"] {
+            let r = mcp_op(op, &bad, "Claude", &m);
+            assert!(r["error"].as_str().unwrap().contains("<script>"), "{r}");
+        }
+        let mut pix = rich_req();
+        pix["html"] = json!("<img src=\"https://example.com/p.gif\">");
+        assert!(mcp_op("mcp_mail_send", &pix, "Claude", &m)["error"].as_str().unwrap().contains("attach_paths"));
+        assert!(m.gates.borrow().is_empty() && m.confirms.borrow().is_empty() && m.log.borrow().is_empty());
+        assert_eq!(*m.creds_asked.borrow(), 0);
+
+        let f = |list: Value| files_of(&json!({"attachments": list}));
+        assert!(f(json!([{"name": "a.txt", "data_b64": "не base64"}])).is_err());
+        assert!(f(json!([{"name": "", "data_b64": "aGk="}])).is_err());
+        assert!(f(json!([{"name": "a.txt", "data_b64": ""}])).is_err());
+        assert!(f(json!("a.txt")).is_err());
+        let many: Vec<Value> = (0..MAX_FILES + 1).map(|i| json!({"name": format!("{i}.txt"), "data_b64": "aGk="})).collect();
+        assert!(f(json!(many)).unwrap_err().contains(&MAX_FILES.to_string()));
+        assert_eq!(f(json!([])).unwrap().len(), 0);
+        // Вместе больше 25 МБ — отказ, хотя каждый файл меньше.
+        let half = b64(&vec![0u8; ATTACH_CAP / 2 + 1]);
+        let e = f(json!([{"name": "a.bin", "data_b64": half}, {"name": "b.bin", "data_b64": half}])).unwrap_err();
+        assert!(e.contains("25"), "{e}");
+    }
+
+    /// Окно подтверждения: вложения с размерами — выше текста и в первых
+    /// 600 знаках; текст — из HTML, со ссылкой, а не из `text` рядом.
+    #[test]
+    fn podtverzhdenie_pokazyvaet_vlozheniya_i_tekst_iz_html() {
+        let mut req = rich_req();
+        req["text"] = json!("совсем другой текст");
+        req["html"] = json!(format!("{TABLE_HTML}<p>{}</p>", "длинный хвост письма ".repeat(80)));
+        let (d, x) = letter_of(&req).unwrap();
+        assert_eq!(d.text, "совсем другой текст", "свой text остаётся простой версией");
+        let p = send_preview_rich(&gmail(), &d, &x);
+        if crate::daemon::ui_lang() != "en" {
+            assert!(p.contains("Вложения (2, 21 Б): отчёт.pdf (13 Б), данные.csv (8 Б)"), "{p}");
+            assert!(p.contains("С оформлением (HTML)"), "{p}");
+        }
+        assert!(p.find("отчёт.pdf").unwrap() < p.find("Добрый день, Иван!").unwrap(), "вложения выше текста: {p}");
+        assert!(p.contains("Аренда | 120 000") && p.contains("в отчёте (https://example.com/report)"), "{p}");
+        assert!(!p.contains("совсем другой текст"), "в окне — то, что увидит получатель: {p}");
+        assert!(p.chars().count() <= 600 && p.ends_with('…'), "влезает в окно целиком: {}", p.chars().count());
+        // Много файлов с длинными именами — строка вложений не съедает окно.
+        let files: Vec<Value> = (0..12).map(|i| json!({"name": format!("очень-длинное-имя-файла-отчёта-за-квартал-{i}.xlsx"), "data_b64": "aGk="})).collect();
+        let (d, x) = letter_of(&json!({"to": "ivan@example.com", "subject": "x", "text": "текст письма", "attachments": files})).unwrap();
+        let p = send_preview_rich(&gmail(), &d, &x);
+        assert!(p.contains("(12, ") && p.contains("текст письма"), "{p}");
+        if crate::daemon::ui_lang() != "en" {
+            assert!(p.contains(" и ещё "), "{p}");
+        }
+        assert!(p.chars().count() <= 600, "{}", p.chars().count());
+        // Простое письмо — как раньше.
+        let (d, x) = letter_of(&send_req()).unwrap();
+        assert_eq!(send_preview_rich(&gmail(), &d, &x), send_preview(&gmail(), &d));
+        assert!(send_preview(&gmail(), &d).ends_with("\n\nсекретное тело письма"));
+    }
+
+    #[test]
+    fn shlyuz_i_zhurnal_pisma_s_vlozheniyami() {
+        let m = Mock::new(vec!["gmail/#send"], false);
+        let r = mcp_op("mcp_mail_send", &rich_req(), "Claude", &m);
+        assert_eq!(r["ok"], false);
+        assert_eq!(m.confirms.borrow().len(), 1);
+        let asked = m.confirms.borrow()[0].clone();
+        assert!(asked.contains("отчёт.pdf") && asked.contains("Аренда | 120 000"), "{asked}");
+        assert_eq!(*m.creds_asked.borrow(), 0, "владелец отказал — пароля не спрашиваем");
+        let log = m.log.borrow();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].2.contains("отчёт.pdf") && log[0].2.contains("HTML") && log[0].2.contains("Отчёт за ноябрь"), "{}", log[0].2);
+        assert!(!log[0].2.contains("Аренда") && !log[0].2.contains("PDF-1.7"), "текст и файлы в журнал не идут: {}", log[0].2);
+        drop(log);
+        // Черновик: без подтверждения, файлы — в журнале.
+        let m = Mock::new(vec!["gmail/#drafts"], false);
+        let _ = mcp_op("mcp_mail_draft", &rich_req(), "Claude", &m);
+        assert!(m.confirms.borrow().is_empty());
+        assert_eq!(*m.creds_asked.borrow(), 1);
+        let log = m.log.borrow();
+        assert!(log[0].0 == "mail_draft" && log[0].2.contains("данные.csv"), "{:?}", log[0]);
+        // Нет доступа к черновикам — отказ, но имена файлов в журнале есть.
+        drop(log);
+        let m = Mock::new(vec![], false);
+        assert_eq!(mcp_op("mcp_mail_draft", &rich_req(), "Claude", &m)["ok"], false);
+        assert!(m.log.borrow()[0].2.contains("отчёт.pdf"));
+        assert_eq!(*m.creds_asked.borrow(), 0);
+    }
+
+    #[test]
+    fn razmer_slovami() {
+        if crate::daemon::ui_lang() != "en" {
+            assert_eq!(size_words(840), "840 Б");
+            assert_eq!(size_words(84 * 1024), "84 КБ");
+            assert_eq!(size_words(1024 * 1024 + 150_000), "1,2 МБ");
+            assert_eq!(size_words(25 * 1024 * 1024), "25,0 МБ");
+        }
     }
 
     /// «Одним письмом»: тот же каркас, что у письма с файлом (mixed →

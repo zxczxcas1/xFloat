@@ -464,6 +464,54 @@ pub fn browser_parent(pid: i32) -> bool {
     false
 }
 
+/// Издатель приложения Claude и Claude Code.
+#[cfg(target_os = "macos")]
+const ANTHROPIC_TEAM: &str = "Q6L2SF6YDW";
+
+/// Клиенты ИИ, которых узнаём по подписи (aibind.rs: «Claude перезапущен»).
+#[cfg(target_os = "macos")]
+const AGENT_APPS: &[&str] = &["com.anthropic.claudefordesktop", "com.anthropic.claude-code"];
+
+/// Клиент процесса MCP, если он подписан известным издателем: номер
+/// процесса и «издатель/программа». Пусковую обёртку приложения Claude
+/// (`disclaimer`) проходим, но только с той же подписью: программу с таким
+/// именем может положить кто угодно.
+///
+/// Гонка с переиспользованием номера — как в `browser_parent`: родство
+/// перепроверяем после проверки подписи.
+#[cfg(target_os = "macos")]
+pub fn agent_client(pid: i32) -> Option<(i32, String)> {
+    let mut chain = vec![pid];
+    let mut p = ppid(pid)?;
+    for _ in 0..3 {
+        if p <= 1 {
+            return None;
+        }
+        let code = code_of_pid(p)?;
+        let id = identifier_of(&code)?;
+        let launcher = id == "disclaimer";
+        if !launcher && !AGENT_APPS.contains(&id.as_str()) {
+            return None;
+        }
+        if !satisfies(code.as_CFTypeRef(), &format!(
+            "anchor apple generic and identifier \"{id}\" and certificate leaf[subject.OU] = \"{ANTHROPIC_TEAM}\"")) {
+            return None;
+        }
+        chain.push(p);
+        if !launcher {
+            return chain.windows(2).all(|w| ppid(w[0]) == Some(w[1]))
+                .then(|| (p, format!("{ANTHROPIC_TEAM}/{id}")));
+        }
+        p = ppid(p)?;
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn agent_client(_pid: i32) -> Option<(i32, String)> {
+    None
+}
+
 /// Linux: механизма подписи процессов нет — честно журналируем путь
 /// исполняемого файла пира из /proc (для будущего белого списка это
 /// НЕ доказательство, только ориентир; подделать путь сложнее, чем имя).
@@ -643,6 +691,23 @@ pub fn same_signer_file(path: &std::path::Path) -> std::result::Result<(), Strin
 
 #[cfg(test)]
 mod tests {
+    /// Живая проверка подписи клиента: `XF_PIDS=1,2 cargo test -- --ignored podpis_klienta`.
+    #[test]
+    #[ignore]
+    fn podpis_klienta_vzhivuyu() {
+        for p in std::env::var("XF_PIDS").unwrap_or_default().split(',').filter_map(|p| p.parse::<i32>().ok()) {
+            let t = std::time::Instant::now();
+            eprintln!("{p}: {:?} за {:?}", super::agent_client(p), t.elapsed());
+        }
+    }
+
+    /// Сам тест запущен не из приложения ИИ напрямую — подписи нет.
+    #[test]
+    fn chuzhoy_klient_bez_podpisi() {
+        assert_eq!(super::agent_client(std::process::id() as i32), None);
+        assert_eq!(super::agent_client(1), None);
+    }
+
     use super::{bundle_of, mapped_match};
     use crate::procinfo::Mapped;
 

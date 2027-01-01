@@ -133,8 +133,8 @@ class _BkWizardState extends State<_BkWizard> {
 
   /// Новый PIN резервного ключа: дважды, как в мастере первого запуска.
   Future<void> _onPin(List<int> digits) async {
-    if (digits.length < 6) {
-      setState(() => _error = tr('e_pin_len'));
+    if (digits.length < (_isToken ? rtPinMin : 6)) {
+      setState(() => _error = tr(_isToken ? 'e_pin_len_rt' : 'e_pin_len'));
       return;
     }
     // Нынешний PIN токена: без него на него нечего записать, а стирать
@@ -371,8 +371,8 @@ class _BkWizardState extends State<_BkWizard> {
         const SizedBox(height: 12),
         PinPad(
           key: const ValueKey('bk_curpin'),
-          length: 12,
-          minLength: 6,
+          length: rtPinCurMax,
+          minLength: rtPinMin,
           error: _error != null,
           onComplete: _onPin,
         ),
@@ -392,12 +392,14 @@ class _BkWizardState extends State<_BkWizard> {
         const SizedBox(height: 7),
         SizedBox(
           width: 330,
-          child: Text(_error ?? (_step == _Step.pin1 ? tr('bk_pin_s') : tr('setup_pin2_s')),
+          child: Text(_error ?? (_step == _Step.pin1 ? tr(_isToken ? 'bk_pin_s_rt' : 'bk_pin_s') : tr('setup_pin2_s')),
               style: ui(t, 12.5, color: _error != null ? t.crit : t.ink2),
               textAlign: TextAlign.center),
         ),
         const SizedBox(height: 18),
-        PinPad(key: ValueKey(_step), length: 6, error: _error != null,
+        // У токена новый PIN — 4–8 цифр (переменная длина), у ключа — шесть.
+        PinPad(key: ValueKey(_step), length: _isToken ? rtPinNewMax : 6,
+            minLength: _isToken ? rtPinMin : null, error: _error != null,
             onComplete: _onPin),
         const SizedBox(height: 14),
         Btn(tr('cancel'), quiet: true, onTap: () {

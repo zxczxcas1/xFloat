@@ -19,7 +19,7 @@ pub struct Hardening {
 /// пользователя — это ожидаемо и не ошибка. Возвращаем честный результат,
 /// а не делаем вид, что всё в порядке.
 #[cfg(unix)]
-pub fn apply() -> Hardening {
+pub fn apply(lock: bool) -> Hardening {
     // Ядровый дамп сохранил бы всю память процесса на диск вместе с ключами.
     let no_core = unsafe {
         let lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -29,7 +29,8 @@ pub fn apply() -> Hardening {
     let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     let roomy = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut lim) == 0 }
         && (lim.rlim_cur == libc::RLIM_INFINITY || lim.rlim_cur >= 128 * 1024 * 1024);
-    let mlock = roomy
+    let mlock = lock
+        && roomy
         && unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) == 0 };
 
     Hardening { no_core, mlock }
@@ -48,7 +49,7 @@ pub fn apply() -> Hardening {
 /// диапазонам и в пределах квоты рабочего набора, а секреты разбросаны
 /// по куче. Честно говорим «не закреплено».
 #[cfg(windows)]
-pub fn apply() -> Hardening {
+pub fn apply(_lock: bool) -> Hardening {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
     };

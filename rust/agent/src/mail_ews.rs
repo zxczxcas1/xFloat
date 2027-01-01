@@ -34,9 +34,15 @@ const MAX_TIME: u64 = 60;
 const MAX_TIME_SEND: u64 = 180;
 /// Потолок ответа: письмо без вложений столько не весит никогда.
 const MAX_REPLY: &str = "67108864";
-/// Потолок запроса. Конфиг curl читается построчно, и строка длиннее
-/// десяти мегабайт у свежего curl обрезается — упираемся заранее.
+/// Потолок запроса в строке конфига. Конфиг curl читается построчно, и
+/// строка длиннее десяти мегабайт у свежего curl обрезается — упираемся
+/// заранее.
 const MAX_REQUEST: usize = 9 * 1024 * 1024;
+/// Тело длиннее этого (письмо с вложениями) идёт не строкой конфига, а
+/// времянкой рядом — тем же способом, что и загрузки в Google.
+const INLINE_BODY: usize = 1024 * 1024;
+/// Потолок запроса с времянкой: 25 МБ вложений в base64 и само письмо.
+const MAX_BODY: usize = 40 * 1024 * 1024;
 /// Метка статуса в конце вывода curl: тело ответа — до неё.
 const STATUS_MARK: &str = "\nXFLOAT-HTTP ";
 
@@ -230,6 +236,7 @@ pub fn req_get_item(id: &str) -> String {
 <t:FieldURI FieldURI=\"message:From\"/><t:FieldURI FieldURI=\"message:ToRecipients\"/>\
 <t:FieldURI FieldURI=\"message:CcRecipients\"/><t:FieldURI FieldURI=\"item:DateTimeSent\"/>\
 <t:FieldURI FieldURI=\"item:DateTimeReceived\"/><t:FieldURI FieldURI=\"message:InternetMessageId\"/>\
+<t:FieldURI FieldURI=\"message:References\"/><t:FieldURI FieldURI=\"message:ReplyTo\"/>\
 <t:FieldURI FieldURI=\"item:Body\"/><t:FieldURI FieldURI=\"item:Attachments\"/>\
 </t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id=\"{}\"/></m:ItemIds></m:GetItem>",
         esc(id)
@@ -269,16 +276,34 @@ pub fn content_language() -> &'static str {
 
 /// Письмо для CreateItem. Порядок элементов задан схемой Exchange:
 /// тема, тело, вложения, потом адресаты.
+#[cfg(test)]
 pub fn req_create(d: &Draft, how: Disposition, attach: Option<(&str, &[u8])>) -> Result<String> {
     req_create_rich(d, how, None, attach)
 }
 
-/// То же с HTML: тело — HTML (простой текст Exchange выведет сам),
-/// картинки — вложениями IsInline с ContentId, на них HTML ссылается
-/// `cid:`. Порядок полей FileAttachment — по схеме: Name, ContentType,
-/// ContentId, IsInline, Content.
+/// То же с HTML — письмо «Поделиться» с одним файлом.
+#[cfg(test)]
 pub fn req_create_rich(d: &Draft, how: Disposition, html: Option<&crate::mail::HtmlBody>,
     attach: Option<(&str, &[u8])>) -> Result<String> {
+    req_create_all(d, how, html, attach.as_slice())
+}
+
+/// Письмо с оформлением и вложениями: тело — HTML (простой текст
+/// Exchange выведет сам), картинки — вложениями IsInline с ContentId, на
+/// них HTML ссылается `cid:`, файлы — обычными вложениями следом.
+/// Порядок полей FileAttachment — по схеме: Name, ContentType,
+/// ContentId, IsInline, Content.
+#[cfg(test)]
+pub fn req_create_all(d: &Draft, how: Disposition, html: Option<&crate::mail::HtmlBody>,
+    attach: &[(&str, &[u8])]) -> Result<String> {
+    req_create_letter(d, how, html, attach, None)
+}
+
+/// То же для письма агента: ответ несёт заголовки цепочки. По схеме
+/// Exchange InReplyTo стоит после вложений (до Culture), References —
+/// после адресатов.
+pub fn req_create_letter(d: &Draft, how: Disposition, html: Option<&crate::mail::HtmlBody>,
+    attach: &[(&str, &[u8])], reply: Option<&crate::mail::Reply>) -> Result<String> {
     use base64::Engine;
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let (disp, folder) = match how {
@@ -297,12 +322,12 @@ pub fn req_create_rich(d: &Draft, how: Disposition, html: Option<&crate::mail::H
 <t:ContentId>{}</t:ContentId><t:IsInline>true</t:IsInline><t:Content>{}</t:Content></t:FileAttachment>",
             esc(&i.name), esc(&i.mime), esc(&i.cid), b64(&i.bytes)));
     }
-    if let Some((name, bytes)) = attach {
+    for (name, bytes) in attach {
         files.push_str(&format!(
             "<t:FileAttachment><t:Name>{}</t:Name>\
-<t:ContentType>application/octet-stream</t:ContentType><t:Content>{}</t:Content>\
+<t:ContentType>{}</t:ContentType><t:Content>{}</t:Content>\
 </t:FileAttachment>",
-            esc(name), b64(bytes)));
+            esc(name), crate::google_api::mime_by_name(name), b64(bytes)));
     }
     let att = if files.is_empty() { String::new() } else { format!("<t:Attachments>{files}</t:Attachments>") };
     let (kind, body) = match html {
@@ -312,9 +337,14 @@ pub fn req_create_rich(d: &Draft, how: Disposition, html: Option<&crate::mail::H
     // Язык письма: иначе Exchange ставит язык ящика (en-US), и Gmail
     // предлагает «перевести с английского» русское письмо.
     let culture = content_language();
+    let (in_reply, refs) = match reply {
+        Some(r) => (format!("<t:InReplyTo>{}</t:InReplyTo>", esc(&r.in_reply_to)),
+                    format!("<t:References>{}</t:References>", esc(&r.references))),
+        None => (String::new(), String::new()),
+    };
     Ok(envelope(&format!(
         "<m:CreateItem MessageDisposition=\"{disp}\">{saved}<m:Items><t:Message>\
-<t:Subject>{}</t:Subject><t:Body BodyType=\"{kind}\">{}</t:Body>{att}<t:Culture>{culture}</t:Culture>{}{}\
+<t:Subject>{}</t:Subject><t:Body BodyType=\"{kind}\">{}</t:Body>{att}{in_reply}<t:Culture>{culture}</t:Culture>{}{}{refs}\
 </t:Message></m:Items></m:CreateItem>",
         esc(&subject),
         esc(&body),
@@ -600,20 +630,48 @@ pub fn parse_find_page(xml: &str) -> Result<(Vec<Header>, bool)> {
     Ok((items
         .children()
         .filter(|n| n.is_element())
-        .filter_map(|it| {
-            let id = child(it, "ItemId")?.attribute("Id")?.to_string();
-            Some(Header {
-                uid: Uid::Ews(id),
-                from: mailbox_list(child(it, "From")),
-                to: text_of(it, "DisplayTo").split(';').map(str::trim).filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>().join(", "),
-                subject: text_of(it, "Subject"),
-                date: text_of(it, "DateTimeReceived"),
-                seen: text_of(it, "IsRead") == "true",
-                received: crate::mail_org::parse_stamp(&text_of(it, "DateTimeReceived")).unwrap_or(0),
-            })
-        })
+        .filter_map(header_of)
         .collect(), more))
+}
+
+/// Письмо из ответа FindItem.
+fn header_of(it: roxmltree::Node) -> Option<Header> {
+    let id = child(it, "ItemId")?.attribute("Id")?.to_string();
+    let date = text_of(it, "DateTimeReceived");
+    Some(Header {
+        uid: Uid::Ews(id),
+        from: mailbox_list(child(it, "From")),
+        to: text_of(it, "DisplayTo").split(';').map(str::trim).filter(|s| !s.is_empty())
+            .collect::<Vec<_>>().join(", "),
+        subject: text_of(it, "Subject"),
+        seen: text_of(it, "IsRead") == "true",
+        folder: String::new(),
+        received: crate::mail_org::parse_stamp(&date).unwrap_or(0),
+        date,
+    })
+}
+
+/// FindItem по нескольким папкам разом: на каждую папку запроса — свой
+/// ответ в том же порядке (письма либо отказ по этой папке).
+pub fn parse_find_multi(xml: &str) -> Result<Vec<Result<Vec<Header>, EwsError>>> {
+    let doc = parse(xml)?;
+    if let Some(f) = fault(&doc) {
+        return Err(f.into());
+    }
+    Ok(messages(&doc)
+        .into_iter()
+        .map(|m| {
+            msg_ok(m)?;
+            let Some(items) = m.descendants().find(|n| n.has_tag_name("Items")) else {
+                return Ok(Vec::new());
+            };
+            Ok(items
+                .children()
+                .filter(|n| n.is_element())
+                .filter_map(header_of)
+                .collect())
+        })
+        .collect())
 }
 
 /// Письмо и id его папки (для проверки, что письмо в названной папке).
@@ -656,6 +714,8 @@ pub fn parse_get_item(xml: &str) -> Result<(Letter, String)> {
             subject: text_of(it, "Subject"),
             date,
             message_id: text_of(it, "InternetMessageId"),
+            reply_to: mailbox_list(child(it, "ReplyTo")),
+            references: text_of(it, "References").split_whitespace().map(str::to_string).collect(),
             text,
             truncated: cut || server_cut,
             attachments,
@@ -664,9 +724,64 @@ pub fn parse_get_item(xml: &str) -> Result<(Letter, String)> {
     ))
 }
 
+#[cfg(test)]
 pub fn parse_create(xml: &str) -> Result<()> {
+    parse_create_id(xml).map(|_| ())
+}
+
+/// Ответ CreateItem или GetItem: id письма и метка его версии (ChangeKey
+/// меняется при каждой правке). У отправленного без копии письма нет.
+pub fn parse_create_id(xml: &str) -> Result<Option<(String, String)>> {
     let doc = parse(xml)?;
-    single(&doc).map(|_| ())
+    let m = single(&doc)?;
+    Ok(m.descendants()
+        .find(|n| n.has_tag_name("Items"))
+        .and_then(|l| l.children().find(|n| n.is_element()))
+        .and_then(|it| child(it, "ItemId"))
+        .and_then(|n| Some((n.attribute("Id").filter(|id| !id.is_empty())?.to_string(),
+                            n.attribute("ChangeKey").unwrap_or("").to_string()))))
+}
+
+/// GetItem только за id и меткой версии.
+pub fn req_get_id(id: &str) -> String {
+    envelope(&format!(
+        "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>\
+<m:ItemIds><t:ItemId Id=\"{}\"/></m:ItemIds></m:GetItem>",
+        esc(id)
+    ))
+}
+
+/// Exchange не принял само письмо (поле или схему), а не отказал в
+/// доступе: такой отказ с заголовками ответа лечится письмом без них.
+fn shape_refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<EwsError>().is_some_and(|x| x.code.contains("Property") || x.code.contains("Schema"))
+}
+
+/// Создать письмо; ответ, который сервер не принял из-за заголовков
+/// цепочки, создаём ещё раз без них. Второе — легло ли письмо в цепочку.
+fn create_letter(a: &Account, c: &Creds, d: &Draft, how: Disposition, html: Option<&crate::mail::HtmlBody>,
+    files: &[(&str, &[u8])], reply: Option<&crate::mail::Reply>) -> Result<(Option<(String, String)>, bool)> {
+    // Отправке — больше времени, чем черновику.
+    let max_time = if how == Disposition::Draft { MAX_TIME } else { MAX_TIME_SEND };
+    let go = |r: Option<&crate::mail::Reply>| -> Result<Option<(String, String)>> {
+        parse_create_id(&post(a, c, &req_create_letter(d, how, html, files, r)?, max_time)?)
+    };
+    match go(reply) {
+        Ok(id) => Ok((id, true)),
+        // Отказ по схеме — письмо не создано и не ушло: повтор безопасен.
+        Err(e) if reply.is_some() && shape_refused(&e) => Ok((go(None)?, false)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Письмо для ответа: заголовки цепочки исходного (оно обязано лежать в
+/// названной папке — как при чтении).
+pub fn reply_meta(a: &Account, c: &Creds, folder: &str, id: &str) -> Result<crate::mail::Reply> {
+    let l = read(a, c, folder, id)?;
+    let to = if l.reply_to.trim().is_empty() { &l.from } else { &l.reply_to };
+    let mut r = crate::mail::reply_from(&l.message_id, &l.references, &l.subject, to)?;
+    r.to = crate::mail::emails_in(&l.to);
+    Ok(r)
 }
 
 // ───────────────────────────── curl ─────────────────────────────
@@ -697,10 +812,28 @@ pub fn curl_quote(s: &str) -> Result<String> {
 /// Конфиг curl: адрес, логин с паролем и тело запроса. Живёт в
 /// зануляемой памяти и уходит только в stdin.
 pub fn curl_config(url: &str, c: &Creds, body: &str) -> Result<Zeroizing<String>> {
+    let data = curl_quote(body)?;
+    if data.len() > MAX_REQUEST {
+        bail!("{}", t2("письмо слишком большое для отправки через Exchange", "the message is too large to send through Exchange"));
+    }
+    // Тело всегда начинается с «<?xml»: «@» в начале значения curl понял
+    // бы как имя файла.
+    curl_config_with(url, c, &data)
+}
+
+/// То же, но тело curl читает из файла: большое письмо в строку конфига
+/// не влезает. Пароль по-прежнему только в stdin — в файле его нет.
+pub fn curl_config_file(url: &str, c: &Creds, body: &std::path::Path) -> Result<Zeroizing<String>> {
+    let p = body.to_str().ok_or_else(|| anyhow!(t2("путь времянки не разобрать", "the temporary file path cannot be read")))?;
+    curl_config_with(url, c, &curl_quote(&format!("@{p}"))?)
+}
+
+/// Общая часть: `data` — готовое значение `data-binary` в кавычках.
+fn curl_config_with(url: &str, c: &Creds, data: &str) -> Result<Zeroizing<String>> {
     if c.login.contains(':') {
         bail!("{}", t2("логин Exchange не может содержать двоеточие", "an Exchange login cannot contain a colon"));
     }
-    let mut cfg = Zeroizing::new(String::with_capacity(body.len() + 512));
+    let mut cfg = Zeroizing::new(String::with_capacity(data.len() + 512));
     cfg.push_str(&format!("url = {}\n", curl_quote(url)?));
     let user = Zeroizing::new(format!("{}:{}", c.login, c.password.as_str()));
     let quoted = Zeroizing::new(curl_quote(&user)?);
@@ -709,14 +842,8 @@ pub fn curl_config(url: &str, c: &Creds, body: &str) -> Result<Zeroizing<String>
     cfg.push('\n');
     cfg.push_str("header = \"Content-Type: text/xml; charset=utf-8\"\n");
     cfg.push_str("user-agent = \"xFloat\"\n");
-    let data = curl_quote(body)?;
-    if data.len() > MAX_REQUEST {
-        bail!("{}", t2("письмо слишком большое для отправки через Exchange", "the message is too large to send through Exchange"));
-    }
-    // Тело всегда начинается с «<?xml»: «@» в начале значения curl понял
-    // бы как имя файла.
     cfg.push_str("data-binary = ");
-    cfg.push_str(&data);
+    cfg.push_str(data);
     cfg.push('\n');
     Ok(cfg)
 }
@@ -830,7 +957,21 @@ fn post(a: &Account, c: &Creds, body: &str, max_time: u64) -> Result<String> {
         bail!("{}", f2!("адрес EWS «{url}» не годится: нужен https://…", "EWS address \"{url}\" is not valid: https://… is needed"));
     }
     let flag = auth_flag()?;
-    let cfg = curl_config(&url, c, body)?;
+    if body.len() > MAX_BODY {
+        bail!("{}", t2("письмо слишком большое для отправки через Exchange", "the message is too large to send through Exchange"));
+    }
+    // Времянка живёт до конца запроса и стирается в любом случае.
+    let tmp = if body.len() > INLINE_BODY {
+        Some(crate::google::TmpBody::write_as("ews-up", body.as_bytes()).map_err(|e| anyhow!(e))?)
+    } else {
+        None
+    };
+    let cfg = match &tmp {
+        Some(t) => curl_config_file(&url, c, t.path())?,
+        None => curl_config(&url, c, body)?,
+    };
+    // Большому письму — время на выгрузку: не меньше 100 КБ/с.
+    let max_time = max_time.max(60 + (body.len() / 100_000) as u64).min(900);
     let max_time = max_time.to_string();
     let write_out = format!("{STATUS_MARK}%{{http_code}}");
     // -q первым: чужой ~/.curlrc не подмешает ни прокси, ни -k.
@@ -960,6 +1101,69 @@ pub fn search(a: &Account, c: &Creds, q: &Query) -> Result<(Vec<Header>, bool)> 
     Ok((list, false))
 }
 
+/// Запрос FindItem сразу по нескольким папкам (их id — в `ParentFolderIds`).
+pub fn req_find_multi(ids: &[String], q: &Query) -> Result<String> {
+    let one = req_find_item(&FolderRef::Known("inbox"), q)?;
+    let all: String = ids.iter().map(|id| FolderRef::Id(id.clone()).xml()).collect();
+    let marker = format!("<m:ParentFolderIds>{}</m:ParentFolderIds>", FolderRef::Known("inbox").xml());
+    if !one.contains(&marker) {
+        bail!("{}", t2("запрос поиска не собрался", "the search request could not be built"));
+    }
+    Ok(one.replace(&marker, &format!("<m:ParentFolderIds>{all}</m:ParentFolderIds>")))
+}
+
+/// Поиск по всем папкам ящика одним запросом: Exchange отвечает по
+/// каждой папке отдельно, мы сводим и подписываем письма папкой.
+pub fn search_all(a: &Account, c: &Creds, q: &Query) -> Result<crate::mail::FoundAll> {
+    let tree = folder_list(a, c)?;
+    let as_folders: Vec<Folder> = tree.iter()
+        .map(|f| Folder { name: f.name.clone(), special: f.special.clone(), noselect: false }).collect();
+    let (names, extra) = crate::mail::folders_to_search(&as_folders);
+    let picked: Vec<&EwsFolder> = names.iter().filter_map(|n| tree.iter().find(|f| &f.name == n)).collect();
+    let ids: Vec<String> = picked.iter().map(|f| f.id.clone()).collect();
+    let mut out = crate::mail::FoundAll { list: Vec::new(), searched: 0, failed: Vec::new(), extra, local: false };
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    // Одним запросом; сервер, который так не умеет (ответ не по числу
+    // папок или отказ по всем), обходим по папке за раз.
+    let multi = post(a, c, &req_find_multi(&ids, q)?, MAX_TIME).and_then(|x| parse_find_multi(&x));
+    let got: Vec<Result<Vec<Header>>> = match multi {
+        Ok(g) if g.len() == picked.len() && g.iter().any(|r| r.is_ok()) => {
+            g.into_iter().map(|r| r.map_err(anyhow::Error::from)).collect()
+        }
+        // Сеть или вход не прошли — по папке за раз будет то же самое,
+        // только в сорок раз дольше.
+        Err(e) if e.downcast_ref::<EwsError>().is_none() => return Err(e),
+        _ => {
+            let mut got = Vec::new();
+            for f in &picked {
+                let r = post(a, c, &req_find_item(&FolderRef::Id(f.id.clone()), q)?, MAX_TIME).and_then(|x| parse_find_item(&x));
+                match r {
+                    Err(e) if e.downcast_ref::<EwsError>().is_none() => return Err(e),
+                    r => got.push(r),
+                }
+            }
+            got
+        }
+    };
+    for (f, r) in picked.iter().zip(got) {
+        match r {
+            Ok(mut list) => {
+                for h in &mut list {
+                    h.folder = f.name.clone();
+                }
+                out.list.extend(list);
+                out.searched += 1;
+            }
+            Err(_) => out.failed.push(f.name.clone()),
+        }
+    }
+    out.list = crate::mail::merge_found(std::mem::take(&mut out.list), q.limit);
+    crate::mail::none_opened(&out)?;
+    Ok(out)
+}
+
 /// ItemId Exchange — base64; иное не отправляем серверу вовсе.
 pub fn id_ok(id: &str) -> bool {
     !id.is_empty()
@@ -988,6 +1192,104 @@ pub fn read(a: &Account, c: &Creds, folder: &str, id: &str) -> Result<Letter> {
     Ok(letter)
 }
 
+/// Вложение письма в ответе GetItem: имя, id, размер; `item` — это
+/// вложенное письмо или иной объект Outlook, а не файл.
+#[derive(Debug, PartialEq)]
+pub struct AttRef {
+    pub name: String,
+    pub id: String,
+    pub size: usize,
+    pub item: bool,
+}
+
+/// Вложения из ответа GetItem — те же, что в списке письма (без картинок
+/// подписи), но с id для загрузки.
+pub fn parse_attachment_refs(xml: &str) -> Result<Vec<AttRef>> {
+    let doc = parse(xml)?;
+    let m = single(&doc)?;
+    Ok(m.descendants()
+        .find(|n| n.has_tag_name("Attachments"))
+        .map(|a| {
+            a.children()
+                .filter(|n| n.is_element())
+                .filter(|n| text_of(*n, "IsInline") != "true")
+                .filter_map(|n| {
+                    Some(AttRef {
+                        id: child(n, "AttachmentId")?.attribute("Id")?.to_string(),
+                        name: text_of(n, "Name"),
+                        size: text_of(n, "Size").parse().unwrap_or(0),
+                        item: n.has_tag_name("ItemAttachment"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// GetAttachment по одному id. Вложенное письмо просим в виде MIME —
+/// так оно сохраняется обычным .eml.
+pub fn req_get_attachment(id: &str) -> String {
+    envelope(&format!(
+        "<m:GetAttachment><m:AttachmentShape><t:IncludeMimeContent>true</t:IncludeMimeContent></m:AttachmentShape>\
+<m:AttachmentIds><t:AttachmentId Id=\"{}\"/></m:AttachmentIds></m:GetAttachment>",
+        esc(id)
+    ))
+}
+
+/// Содержимое вложения: у файла — Content, у вложенного письма — MimeContent.
+pub fn parse_get_attachment(xml: &str) -> Result<Vec<u8>> {
+    use base64::Engine;
+    let doc = parse(xml)?;
+    let m = single(&doc)?;
+    let b64 = m
+        .descendants()
+        .find(|n| n.has_tag_name("Content") || n.has_tag_name("MimeContent"))
+        .and_then(|n| n.text())
+        .ok_or_else(|| anyhow!(t2("Exchange ответил без содержимого вложения", "Exchange answered without the attachment content")))?;
+    let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(clean)
+        .map_err(|_| anyhow!(t2("содержимое вложения не разобрать", "the attachment content cannot be decoded")))
+}
+
+/// Письмо вместе с вложениями (все или одно по имени). Вложения качаем
+/// по одному: так ответ Exchange не упирается в общий предел размера.
+pub fn read_files(a: &Account, c: &Creds, folder: &str, id: &str, want: &str) -> Result<(Letter, crate::mail::Files)> {
+    use crate::mail::{file_wanted, FilePart, ATTACH_CAP, MAX_FILES};
+    // Проверка папки — та же, что при чтении: чужой uid файлов не откроет.
+    let letter = read(a, c, folder, id)?;
+    let refs = parse_attachment_refs(&post(a, c, &req_get_item(id), MAX_TIME)?)?;
+    let mut out = crate::mail::Files::default();
+    let (mut total, mut seen) = (0usize, false);
+    for r in refs {
+        if !file_wanted(want, &r.name) {
+            continue;
+        }
+        seen = true;
+        if r.size > ATTACH_CAP {
+            out.skipped.push(crate::mail::too_big(&r.name));
+            continue;
+        }
+        if total + r.size > ATTACH_CAP || out.got.len() >= MAX_FILES {
+            out.skipped.push(f2!("{} — не влезло в 25 МБ за раз, запроси его отдельно по имени",
+                "{} — did not fit into 25 MB at once, ask for it separately by name", r.name));
+            continue;
+        }
+        match post(a, c, &req_get_attachment(&r.id), MAX_TIME_SEND).and_then(|x| parse_get_attachment(&x)) {
+            Ok(bytes) => {
+                total += bytes.len();
+                let name = if r.item && !r.name.to_lowercase().ends_with(".eml") { format!("{}.eml", r.name) } else { r.name };
+                out.got.push(FilePart { name, bytes });
+            }
+            Err(e) => out.skipped.push(format!("{} — {e:#}", r.name)),
+        }
+    }
+    if !seen && !want.trim().is_empty() {
+        bail!("{}", f2!("вложения «{}» в письме нет", "the message has no attachment \"{}\"", want.trim()));
+    }
+    Ok((letter, out))
+}
+
 pub fn short_id(id: &str) -> String {
     let n = id.chars().count();
     if n <= 12 {
@@ -1009,22 +1311,65 @@ fn known_name(a: &Account, c: &Creds, known: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-pub fn draft(a: &Account, c: &Creds, d: &Draft) -> Result<String> {
-    parse_create(&post(a, c, &req_create(d, Disposition::Draft, None)?, MAX_TIME)?)?;
-    Ok(known_name(a, c, "drafts", "Drafts"))
+/// Итог письма агента на Exchange.
+pub struct Created {
+    /// Папка, куда легло (черновики или копия отправленного).
+    pub folder: Option<String>,
+    /// id черновика и метка его версии (ChangeKey).
+    pub id: Option<(String, String)>,
+    /// Ответ лёг в цепочку (false — сервер не принял заголовки ответа).
+    pub threaded: bool,
 }
 
-/// Отправка. Ok — папка с копией, если копию просили.
-pub fn send(a: &Account, c: &Creds, d: &Draft, save_copy: bool, attach: Option<(&str, &[u8])>) -> Result<Option<String>> {
-    send_rich(a, c, d, save_copy, None, attach)
+/// Черновик: простой или с оформлением и вложениями.
+pub fn draft_all(a: &Account, c: &Creds, d: &Draft, html: Option<&crate::mail::HtmlBody>,
+    files: &[(&str, &[u8])], reply: Option<&crate::mail::Reply>) -> Result<Created> {
+    let (id, threaded) = create_letter(a, c, d, Disposition::Draft, html, files, reply)?;
+    Ok(Created { folder: Some(known_name(a, c, "drafts", "Drafts")), id, threaded })
 }
 
-/// Отправка с HTML и картинками внутри (`req_create_rich`).
+pub fn to_trash(a: &Account, c: &Creds, id: &str, mark: &str) -> Result<()> {
+    if !id_ok(id) {
+        bail!("{}", t2("uid письма Exchange — строка из поиска, как есть", "an Exchange message uid is the string from the search, as is"));
+    }
+    let gone = || anyhow!(t2("в черновиках его уже нет — отправлен, перемещён или убран", "it is no longer in drafts — sent, moved or removed"));
+    let now = match parse_create_id(&post(a, c, &req_get_id(id), MAX_TIME)?) {
+        Ok(Some((_, key))) => key,
+        Ok(None) => return Err(gone()),
+        Err(e) if e.downcast_ref::<EwsError>().is_some_and(|x| x.code.starts_with("ErrorInvalidId") || x.code == "ErrorItemNotFound") => {
+            return Err(gone());
+        }
+        Err(e) => return Err(e),
+    };
+    if !draft_untouched(mark, &now) {
+        bail!("{}", t2("его правили после xFloat — оставлен как есть", "it was edited after xFloat — left as is"));
+    }
+    let (_, errs) = parse_move(&post(a, c, &req_move(&[id.to_string()], &FolderRef::Known("deleteditems")), MAX_TIME)?)?;
+    match errs.into_iter().next() {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
+}
+
+/// Черновик не меняли с тех пор, как xFloat его положил: метка версии та
+/// же. Без метки (старый сервер её не вернул) сравнивать не с чем.
+pub(crate) fn draft_untouched(mark: &str, now: &str) -> bool {
+    mark.is_empty() || mark == now
+}
+
+/// Отправка с HTML и картинками внутри — письмо «Поделиться».
 pub fn send_rich(a: &Account, c: &Creds, d: &Draft, save_copy: bool, html: Option<&crate::mail::HtmlBody>,
     attach: Option<(&str, &[u8])>) -> Result<Option<String>> {
+    Ok(send_all(a, c, d, save_copy, html, attach.as_slice(), None)?.folder)
+}
+
+/// Отправка: простая или с оформлением и вложениями. Ok — папка с
+/// копией, если копию просили.
+pub fn send_all(a: &Account, c: &Creds, d: &Draft, save_copy: bool, html: Option<&crate::mail::HtmlBody>,
+    files: &[(&str, &[u8])], reply: Option<&crate::mail::Reply>) -> Result<Created> {
     let how = if save_copy { Disposition::SendAndSave } else { Disposition::SendOnly };
-    parse_create(&post(a, c, &req_create_rich(d, how, html, attach)?, MAX_TIME_SEND)?)?;
-    Ok(save_copy.then(|| known_name(a, c, "sentitems", "Sent Items")))
+    let (_, threaded) = create_letter(a, c, d, how, html, files, reply)?;
+    Ok(Created { folder: save_copy.then(|| known_name(a, c, "sentitems", "Sent Items")), id: None, threaded })
 }
 
 // ───────────────────────────── уборка ─────────────────────────────
@@ -1122,6 +1467,7 @@ pub fn parse_get_heads(xml: &str) -> Result<Vec<Result<(Header, String), EwsErro
                     received: crate::mail_org::parse_stamp(&date).unwrap_or(0),
                     date,
                     seen: text_of(it, "IsRead") == "true",
+                    folder: String::new(),
                 },
                 parent,
             ))
@@ -1295,6 +1641,111 @@ mod tests {
     const M: &str = "xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" \
 xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\"";
 
+    /// Ответ в цепочке: заголовки стоят там, где велит схема Exchange
+    /// (иначе сервер отвергает запрос целиком); id черновика — из ответа.
+    #[test]
+    fn otvet_i_id_chernovika() {
+        let d = Draft { to: "ivan@example.com".into(), cc: "anna@example.com".into(), subject: "Re: Счёт".into(), text: "Принято".into() };
+        let reply = crate::mail::reply_from("<m2@example.com>", &["<m1@example.com>".into()], "Счёт", "ivan@example.com").unwrap();
+        let r = req_create_letter(&d, Disposition::Draft, None, &[("a.txt", b"hi")], Some(&reply)).unwrap();
+        let at = |needle: &str| r.find(needle).unwrap_or_else(|| panic!("нет {needle}: {r}"));
+        assert!(at("</t:Attachments>") < at("<t:InReplyTo>&lt;m2@example.com&gt;</t:InReplyTo>"));
+        assert!(at("<t:InReplyTo>") < at("<t:Culture>"));
+        assert!(at("<t:CcRecipients>") < at("<t:References>&lt;m1@example.com&gt; &lt;m2@example.com&gt;</t:References>"));
+        assert!(at("</t:References>") < at("</t:Message>"));
+        // Обычное письмо этих полей не несёт и собирается как раньше.
+        let plain = req_create_all(&d, Disposition::Draft, None, &[]).unwrap();
+        assert!(!plain.contains("InReplyTo") && !plain.contains("References"));
+        assert_eq!(plain, req_create_letter(&d, Disposition::Draft, None, &[], None).unwrap());
+
+        let made = wrap(&format!("<m:CreateItemResponse {M}><m:ResponseMessages>\
+<m:CreateItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Items>\
+<t:Message><t:ItemId Id=\"AAMkDraft1=\" ChangeKey=\"CQAA\"/></t:Message></m:Items></m:CreateItemResponseMessage>\
+</m:ResponseMessages></m:CreateItemResponse>"));
+        assert_eq!(parse_create_id(&made).unwrap(), Some(("AAMkDraft1=".to_string(), "CQAA".to_string())));
+        assert!(draft_untouched("CQAA", "CQAA"));
+        assert!(!draft_untouched("CQAA", "CQAB"), "метка сменилась — черновик правили");
+        assert!(draft_untouched("", "CQAB"), "без метки сравнивать не с чем");
+        assert!(req_get_id("AAMk\"x").contains("<t:ItemId Id=\"AAMk&quot;x\"/>"));
+        assert!(parse_create(&made).is_ok());
+        // Отправленное без копии: письма в ответе нет — и это не ошибка.
+        let sent = wrap(&format!("<m:CreateItemResponse {M}><m:ResponseMessages>\
+<m:CreateItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Items/></m:CreateItemResponseMessage>\
+</m:ResponseMessages></m:CreateItemResponse>"));
+        assert_eq!(parse_create_id(&sent).unwrap(), None);
+        // Отказ по схеме или полю лечится письмом без заголовков ответа;
+        // отказ в доступе — нет.
+        let refused = |code: &str| anyhow::Error::from(EwsError { code: code.into(), text: String::new() });
+        assert!(shape_refused(&refused("ErrorSchemaValidation")));
+        assert!(shape_refused(&refused("ErrorInvalidPropertySet")));
+        assert!(!shape_refused(&refused("ErrorAccessDenied")));
+        assert!(!shape_refused(&anyhow!("сеть")));
+    }
+
+    /// Вложения Exchange: id — из письма, содержимое — отдельным запросом;
+    /// вложенное письмо приходит как MIME.
+    #[test]
+    fn vlozheniya_exchange() {
+        let get = wrap(&format!("<m:GetItemResponse {M}><m:ResponseMessages>\
+<m:GetItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message>\
+<t:ItemId Id=\"AAMkA1=\"/><t:ParentFolderId Id=\"IN\"/><t:Subject>Счёт</t:Subject>\
+<t:Attachments><t:FileAttachment><t:AttachmentId Id=\"ATT1=\"/><t:Name>r.pdf</t:Name><t:Size>12345</t:Size><t:IsInline>false</t:IsInline></t:FileAttachment>\
+<t:FileAttachment><t:AttachmentId Id=\"ATT2=\"/><t:Name>image001.png</t:Name><t:Size>99</t:Size><t:IsInline>true</t:IsInline></t:FileAttachment>\
+<t:ItemAttachment><t:AttachmentId Id=\"ATT3=\"/><t:Name>Пересланное</t:Name><t:Size>777</t:Size></t:ItemAttachment></t:Attachments>\
+</t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse>"));
+        let refs = parse_attachment_refs(&get).unwrap();
+        assert_eq!(refs, [
+            AttRef { name: "r.pdf".into(), id: "ATT1=".into(), size: 12345, item: false },
+            AttRef { name: "Пересланное".into(), id: "ATT3=".into(), size: 777, item: true },
+        ], "картинка подписи — не вложение");
+        let q = req_get_attachment("ATT1=\"/><x");
+        assert!(q.contains("<t:AttachmentId Id=\"ATT1=&quot;/&gt;&lt;x\"/>"), "{q}");
+        assert!(q.find("<m:AttachmentShape>").unwrap() < q.find("<m:AttachmentIds>").unwrap());
+        let file = wrap(&format!("<m:GetAttachmentResponse {M}><m:ResponseMessages>\
+<m:GetAttachmentResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Attachments>\
+<t:FileAttachment><t:AttachmentId Id=\"ATT1=\"/><t:Name>r.pdf</t:Name><t:Content>JVBERi0x\r\nLjcgZmFrZQ==</t:Content></t:FileAttachment>\
+</m:Attachments></m:GetAttachmentResponseMessage></m:ResponseMessages></m:GetAttachmentResponse>"));
+        assert_eq!(parse_get_attachment(&file).unwrap(), b"%PDF-1.7 fake");
+        let item = wrap(&format!("<m:GetAttachmentResponse {M}><m:ResponseMessages>\
+<m:GetAttachmentResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Attachments>\
+<t:ItemAttachment><t:AttachmentId Id=\"ATT3=\"/><t:Name>Пересланное</t:Name><t:Message>\
+<t:MimeContent CharacterSet=\"UTF-8\">U3ViamVjdDogeA0KDQp5</t:MimeContent></t:Message></t:ItemAttachment>\
+</m:Attachments></m:GetAttachmentResponseMessage></m:ResponseMessages></m:GetAttachmentResponse>"));
+        assert_eq!(parse_get_attachment(&item).unwrap(), b"Subject: x\r\n\r\ny");
+        let gone = wrap(&format!("<m:GetAttachmentResponse {M}><m:ResponseMessages>\
+<m:GetAttachmentResponseMessage ResponseClass=\"Error\"><m:MessageText>нет</m:MessageText>\
+<m:ResponseCode>ErrorItemNotFound</m:ResponseCode></m:GetAttachmentResponseMessage></m:ResponseMessages></m:GetAttachmentResponse>"));
+        assert!(parse_get_attachment(&gone).is_err());
+    }
+
+    /// Поиск по всем папкам: один запрос с несколькими папками, ответ —
+    /// по папке на каждую, отказ одной папки остальным не мешает.
+    #[test]
+    fn poisk_po_neskolkim_papkam() {
+        let q = Query { folder: "*".into(), query: "договор".into(), from: String::new(), since: String::new(), limit: 5 };
+        let r = req_find_multi(&["AAA=".into(), "BBB=".into()], &q).unwrap();
+        assert!(r.contains("<m:ParentFolderIds><t:FolderId Id=\"AAA=\"/><t:FolderId Id=\"BBB=\"/></m:ParentFolderIds>"), "{r}");
+        assert!(!r.contains("DistinguishedFolderId"), "{r}");
+        assert!(r.contains("MaxEntriesReturned=\"5\""));
+        let xml = r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:FindItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:FindItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:RootFolder IncludesLastItemInRange="true"><t:Items>
+<t:Message><t:ItemId Id="AA1="/><t:Subject>Договор</t:Subject><t:DateTimeReceived>2026-12-27T10:00:00Z</t:DateTimeReceived><t:DisplayTo>Иван</t:DisplayTo><t:IsRead>true</t:IsRead></t:Message>
+</t:Items></m:RootFolder></m:FindItemResponseMessage>
+<m:FindItemResponseMessage ResponseClass="Error"><m:MessageText>нет доступа</m:MessageText><m:ResponseCode>ErrorAccessDenied</m:ResponseCode></m:FindItemResponseMessage>
+<m:FindItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:RootFolder IncludesLastItemInRange="true"><t:Items/></m:RootFolder></m:FindItemResponseMessage>
+</m:ResponseMessages></m:FindItemResponse></s:Body></s:Envelope>"#;
+        let got = parse_find_multi(xml).unwrap();
+        assert_eq!(got.len(), 3);
+        let first = got[0].as_ref().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].subject, "Договор");
+        assert_eq!(first[0].uid, Uid::Ews("AA1=".into()));
+        assert!(first[0].received > 0);
+        assert_eq!(got[1].as_ref().unwrap_err().code, "ErrorAccessDenied");
+        assert!(got[2].as_ref().unwrap().is_empty());
+    }
+
     #[test]
     fn adres_ews_i_ekranirovanie() {
         assert_eq!(default_url("mail0.corp.example"), "https://mail0.corp.example/EWS/Exchange.asmx");
@@ -1394,6 +1845,54 @@ xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\"";
         assert!(!x.contains("<t:Body BodyType=\"Text\">"));
         // Без HTML — как было.
         assert_eq!(req_create(&d, Disposition::SendOnly, None).unwrap(), req_create_rich(&d, Disposition::SendOnly, None, None).unwrap());
+    }
+
+    /// Черновик агента: HTML-тело как написано и два файла со своими
+    /// типами — обычными вложениями, до адресатов; адресат черновику не
+    /// обязателен.
+    #[test]
+    fn chernovik_s_oformleniem_i_dvumya_faylami() {
+        let html = crate::mail::HtmlBody { html: "<p>Итоги: <b>ок</b></p><table><tr><td>A & B</td></tr></table>".into(), inline: vec![] };
+        let d = Draft { to: String::new(), cc: String::new(), subject: "Отчёт".into(), text: "Итоги: ок".into() };
+        let files: [(&str, &[u8]); 2] = [("отчёт.pdf", b"%PDF"), ("данные <1>.xlsx", b"PK")];
+        let x = req_create_all(&d, Disposition::Draft, Some(&html), &files).unwrap();
+        assert!(x.contains("MessageDisposition=\"SaveOnly\"") && x.contains("<t:DistinguishedFolderId Id=\"drafts\"/>"));
+        assert!(x.contains("<t:Body BodyType=\"HTML\">&lt;p&gt;Итоги: &lt;b&gt;ок&lt;/b&gt;&lt;/p&gt;&lt;table&gt;&lt;tr&gt;&lt;td&gt;A &amp; B&lt;/td&gt;"), "{x}");
+        assert!(x.contains("<t:FileAttachment><t:Name>отчёт.pdf</t:Name>\
+<t:ContentType>application/pdf</t:ContentType><t:Content>JVBERg==</t:Content></t:FileAttachment>"), "{x}");
+        assert!(x.contains("<t:Name>данные &lt;1&gt;.xlsx</t:Name>\
+<t:ContentType>application/vnd.openxmlformats-officedocument.spreadsheetml.sheet</t:ContentType><t:Content>UEs=</t:Content>"), "{x}");
+        assert_eq!(x.matches("<t:FileAttachment>").count(), 2);
+        assert_eq!(x.matches("<t:Attachments>").count(), 1);
+        assert!(!x.contains("IsInline") && !x.contains("ToRecipients"), "{x}");
+        assert!(x.find("<t:Body").unwrap() < x.find("<t:Attachments>").unwrap());
+        assert!(x.find("</t:Attachments>").unwrap() < x.find("<t:Culture>").unwrap());
+        roxmltree::Document::parse(&x).expect("запрос — правильный XML");
+        // Отправка того же письма: адресаты после вложений.
+        let d = Draft { to: "ivan@example.com".into(), ..d };
+        let s = req_create_all(&d, Disposition::SendAndSave, Some(&html), &files).unwrap();
+        assert!(s.contains("SendAndSaveCopy") && s.find("</t:Attachments>").unwrap() < s.find("<t:ToRecipients>").unwrap());
+        // Только файлы — тело текстом; без всего — как простое письмо.
+        let t = req_create_all(&d, Disposition::Draft, None, &files[..1]).unwrap();
+        assert!(t.contains("<t:Body BodyType=\"Text\">Итоги: ок</t:Body><t:Attachments>"));
+        assert_eq!(req_create_all(&d, Disposition::Draft, None, &[]).unwrap(), req_create(&d, Disposition::Draft, None).unwrap());
+    }
+
+    /// Большое письмо: тело — файлом рядом, пароль по-прежнему только в
+    /// конфиге, что уходит в stdin.
+    #[test]
+    fn bolshoe_telo_idyot_faylom() {
+        let c = Creds { login: "CORP\\owner".into(), password: Zeroizing::new("p\"a\nss".into()) };
+        let cfg = curl_config_file("https://m.example.com/EWS/Exchange.asmx", &c, std::path::Path::new("/tmp/xf dir/ews-up-1.bin")).unwrap();
+        let lines: Vec<&str> = cfg.lines().collect();
+        assert_eq!(lines.len(), 5, "{}", cfg.as_str());
+        assert_eq!(lines[4], "data-binary = \"@/tmp/xf dir/ews-up-1.bin\"");
+        assert!(lines[1].starts_with("user = \"CORP\\\\owner:p"));
+        let win = curl_config_file("https://m.example.com/EWS/Exchange.asmx", &c, std::path::Path::new("C:\\Users\\u\\ews.bin")).unwrap();
+        assert!(win.lines().last().unwrap().ends_with("\"@C:\\\\Users\\\\u\\\\ews.bin\""), "{}", win.as_str());
+        // Запрос с вложениями на 25 МБ в строку конфига не влезает, а в потолок времянки — да.
+        let big = 25 * 1024 * 1024 * 4 / 3 + 64 * 1024;
+        assert!(big > MAX_REQUEST && big < MAX_BODY && INLINE_BODY < MAX_REQUEST);
     }
 
     #[test]

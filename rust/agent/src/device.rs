@@ -222,6 +222,15 @@ pub fn verified() -> bool {
     }
 }
 
+/// То же для сторожевого цикла: не ждёт, пока железка занята операцией.
+/// `None` — занята, судить о проверке PIN сейчас нельзя.
+pub fn verified_now() -> Option<bool> {
+    match preferred() {
+        Kind::Yubi => crate::card::verified_now(),
+        Kind::Rt => crate::rtcard::verified_now(),
+    }
+}
+
 /// Операция на открытой сессии текущей железки.
 pub fn with_verified<T>(f: impl FnOnce(&mut dyn Carrier) -> Result<T>) -> Result<T> {
     match current() {

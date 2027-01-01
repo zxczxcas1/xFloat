@@ -23,7 +23,12 @@ class AppTitleBar extends StatelessWidget {
 
   final Widget? trailing;
 
-  const AppTitleBar({super.key, this.trailing});
+  final Widget? lead;
+
+  /// Место системных «светофоров» macOS слева: три кнопки и поле за ними.
+  static const double macLights = 72;
+
+  const AppTitleBar({super.key, this.trailing, this.lead});
 
   @override
   Widget build(BuildContext context) {
@@ -51,23 +56,50 @@ class AppTitleBar extends StatelessWidget {
             color: t.acc,
           )),
     ];
-    return SizedBox(
+    // Марка — не кнопка: нажатие сквозь неё достаётся слою перетаскивания.
+    final mark = IgnorePointer(
+        child: Row(mainAxisSize: MainAxisSize.min,
+            children: Platform.isMacOS ? brand.reversed.toList() : brand));
+    // Ключ — в свободной части полосы, прижат влево; пустое место за ним
+    // по-прежнему тянет окно.
+    final keyPart = lead == null
+        ? const Spacer()
+        : Expanded(child: Align(alignment: Alignment.centerLeft, child: lead));
+    return Container(
       height: height,
-      // Перетаскивание — всей полосой, кроме кнопок: так ведут себя
-      // заголовки везде, и мышечная память человека не ломается.
-      // Двойной клик распахивает и возвращает — это тоже её язык.
-      child: DragToMoveArea(
-        child: Row(children: [
+      // С ключом в заголовке полоса стала частью интерфейса — отделяем её
+      // от экрана той же тонкой линией, что стояла под прежней полосой.
+      decoration: lead == null
+          ? null
+          : BoxDecoration(border: Border(bottom: BorderSide(color: t.lineSoft))),
+      child: Stack(children: [
+        // Перетаскивание — всей полосой, кроме кнопок: так ведут себя
+        // заголовки везде, и мышечная память человека не ломается.
+        // Двойной клик распахивает и возвращает — это тоже её язык.
+        //
+        // Слой лежит ПОД кнопками, а не вокруг них. Пока он был родителем,
+        // его «двойной клик» спорил с каждым нажатием кнопки, и та отвечала
+        // с задержкой в треть секунды — для «Заблокировать» это заметно.
+        const Positioned.fill(child: DragToMoveArea(child: SizedBox.expand())),
+        Row(children: [
           if (Platform.isMacOS) ...[
             // Слева — системные «светофоры», марка с именем справа.
-            const Spacer(),
+            if (lead != null) const SizedBox(width: macLights),
+            keyPart,
+            if (lead != null) const SizedBox(width: 6),
             if (trailing != null) ...[trailing!, const SizedBox(width: 10)],
-            ...brand.reversed,
+            mark,
             const SizedBox(width: 11),
           ] else ...[
             const SizedBox(width: 11),
-            ...brand,
-            const Spacer(),
+            mark,
+            if (lead != null)
+              Container(
+                  width: 1, height: 14,
+                  margin: const EdgeInsets.symmetric(horizontal: 10),
+                  color: t.line),
+            keyPart,
+            if (lead != null) const SizedBox(width: 6),
             if (trailing != null) ...[trailing!, const SizedBox(width: 8)],
             _WinBtn(
               icon: Icons.remove,
@@ -83,7 +115,7 @@ class AppTitleBar extends StatelessWidget {
             const SizedBox(width: 4),
           ],
         ]),
-      ),
+      ]),
     );
   }
 }

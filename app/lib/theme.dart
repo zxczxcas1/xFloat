@@ -251,6 +251,8 @@ class AppSettings extends ChangeNotifier {
     save();
     notifyListeners();
   }
+  String grantPreset = 'use';
+
   Map<String, Map<String, String>> people = {};
 
   String personName(String id) {
@@ -322,6 +324,7 @@ class AppSettings extends ChangeNotifier {
       if (j['hidden_tabs'] is List) {
         hiddenTabs = [for (final x in (j['hidden_tabs'] as List)) x.toString()];
       }
+      grantPreset = j['grant_preset'] == 'full' ? 'full' : 'use';
       if (j['favorites'] is List) {
         favorites = [for (final x in (j['favorites'] as List)) x.toString()];
       }
@@ -386,6 +389,7 @@ class AppSettings extends ChangeNotifier {
         'servers': servers,
         'favorites': favorites,
         'hidden_tabs': hiddenTabs,
+        'grant_preset': grantPreset,
         'people': people,
         'reg': regChoice,
         'regOff': regOff.toList(),

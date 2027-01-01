@@ -299,6 +299,13 @@ pub fn verified() -> bool {
     matches!(&*cell(), Some(s) if s.pin_ok)
 }
 
+/// То же, но не дожидаясь занятой карты: `None` — с картой прямо сейчас
+/// идёт операция (сторожевой цикл на ней стоять не должен).
+pub fn verified_now() -> Option<bool> {
+    let g = CARD.get_or_init(|| Mutex::new(None)).try_lock().ok()?;
+    Some(matches!(&*g, Some(s) if s.pin_ok))
+}
+
 /// То же, но с настоящей пробой карты — для признака, который показывают
 /// человеку.
 ///

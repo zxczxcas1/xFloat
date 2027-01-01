@@ -190,7 +190,7 @@ fn take_str<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
 /// Закрытый ключ RSA для крейта rsa. Сами, а не `TryFrom` из ssh-key:
 /// в 0.6.7 он собирает ключ из множителей (p, p) вместо (p, q), и
 /// подпись RSA там не работает вовсе.
-fn rsa_key(kp: &ssh_key::private::RsaKeypair) -> Option<rsa::PrivateKey> {
+pub(crate) fn rsa_key(kp: &ssh_key::private::RsaKeypair) -> Option<rsa::PrivateKey> {
     let n = |m: &ssh_key::Mpint| m.as_positive_bytes().map(rsa::BoxedUint::from_be_slice_vartime);
     let k = rsa::PrivateKey::from_components(
         n(&kp.public.n)?, n(&kp.public.e)?, n(&kp.private.d)?,

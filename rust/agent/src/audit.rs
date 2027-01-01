@@ -26,6 +26,56 @@ pub struct Entry {
     /// Без значений секретов: пишется то, что знает сам агент.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub res: String,
+}
+
+thread_local! {
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn refuse_mark() {
+    REFUSED.with(|c| c.set(true));
+}
+
+/// Новый запрос — отметка прошлого не в счёт.
+pub fn refuse_reset() {
+    REFUSED.with(|c| c.set(false));
+}
+
+pub fn refuse_seen() -> bool {
+    REFUSED.with(|c| c.get())
+}
+
+/// События-операции: их неудача без отказа xFloat — сбой самой операции
+/// (сеть, сервер, чужой сервис). У остальных событий неудача без пометки
+/// читается как отказ: так журнал не спрячет настоящий отказ в «ошибки».
+const RUNS: &[&str] = &[
+    "mail_read", "mail_draft", "mail_send", "mail_account", "mail_move", "mail_delete", "mail_folder",
+    "mail_rule", "mail_cleanup", "google_read", "google_change", "google_send", "google_delete",
+    "google_share", "google_account", "tg_read", "tg_send", "tg_login", "tg_bot", "share_sent",
+    "key_grant", "key_revoke", "harden_ssh", "person_access", "person_access_revoke",
+    "rotate", "rotate_stuck", "rotate_token", "git_sync", "sync_key", "playbook", "access_check",
+    "ext_save", "import", "export", "mcp_add", "mcp_edit", "mcp_delete", "mcp_move", "mcp_secret_set",
+    "mcp_tag_rename", "mcp_put_secret", "mcp_person_key",
+];
+
+pub fn outcome(e: &Entry) -> &'static str {
+    if e.ok {
+        return "ok";
+    }
+    match e.res.as_str() {
+        "err" => return "err",
+        "deny" => return "deny",
+        _ => {}
+    }
+    if e.ev == "ai_use" {
+        const DENY: [&str; 12] = ["не выдан", "выданного доступа", "не подтвердил", "Не запускаю",
+            "не разрешен", "не разрешён", "заблокирован", "закрытая папка", "не входит в выданный",
+            "not granted", "outside the granted", "did not confirm"];
+        return if DENY.iter().any(|w| e.detail.contains(w)) { "deny" } else { "err" };
+    }
+    if RUNS.contains(&e.ev.as_str()) { "err" } else { "deny" }
 }
 
 fn path() -> std::path::PathBuf {
@@ -142,15 +192,38 @@ pub fn log(ev: &str, target: &str, client: &str, ok: bool) {
 
 /// То же, но с записью, ЧЕМ доказано присутствие (см. `presence.rs`).
 pub fn log_how(ev: &str, target: &str, client: &str, ok: bool, how: &str) {
-    log_full(ev, target, client, ok, how, "")
+    log_full(ev, target, client, ok, how, "", "")
 }
 
 /// То же, с подробностью действия (журнал ИИ).
 pub fn log_detail(ev: &str, target: &str, client: &str, ok: bool, detail: &str) {
-    log_full(ev, target, client, ok, "", detail)
+    log_full(ev, target, client, ok, "", detail, "")
 }
 
-fn log_full(ev: &str, target: &str, client: &str, ok: bool, how: &str, detail: &str) {
+/// Неудача с известным итогом: `err` — сбой операции, `deny` — отказ.
+/// Для мест, где итог знает сам вызывающий (журнал действий агента).
+pub fn log_fail(ev: &str, target: &str, client: &str, res: &str, detail: &str) {
+    log_full(ev, target, client, false, "", detail, if res == "err" { "err" } else { "deny" })
+}
+
+/// Итог неудачи для записи: названный вызывающим, иначе по отметке отказа
+/// в этом запросе, иначе по виду события. Пусто — «не знаем» (при чтении
+/// такое считается отказом).
+fn fail_res(ev: &str, ok: bool, given: &str) -> &'static str {
+    if ok {
+        ""
+    } else if given == "err" {
+        "err"
+    } else if given == "deny" || refuse_seen() {
+        "deny"
+    } else if RUNS.contains(&ev) {
+        "err"
+    } else {
+        ""
+    }
+}
+
+fn log_full(ev: &str, target: &str, client: &str, ok: bool, how: &str, detail: &str, res: &str) {
     let e = Entry {
         ts: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -162,6 +235,7 @@ fn log_full(ev: &str, target: &str, client: &str, ok: bool, how: &str, detail: &
         how: how.to_string(),
         ok,
         detail: detail.to_string(),
+        res: fail_res(ev, ok, res).to_string(),
     };
     if let Err(err) = append(&e) {
         eprintln!("аудит: не записалось: {err}");
@@ -299,11 +373,58 @@ mod tests {
 
     #[test]
     fn entry_roundtrip() {
-        let e = Entry { ts: 5, how: String::new(), detail: String::new(), ev: "copy".into(), target: "a.example".into(),
+        let e = Entry { res: String::new(), ts: 5, how: String::new(), detail: String::new(), ev: "copy".into(), target: "a.example".into(),
                         client: "com.example.app".into(), ok: true };
         let s = serde_json::to_string(&e).unwrap();
         assert!(!s.contains("secret"), "значений в журнале не бывает");
         let back: Entry = serde_json::from_str(&s).unwrap();
         assert_eq!(back.target, "a.example");
     }
+    #[test]
+    fn tri_ishoda() {
+        let e = |ev: &str, ok: bool, res: &str, detail: &str| Entry { ts: 1, ev: ev.into(), target: String::new(),
+            client: "ai:A · x".into(), how: String::new(), ok, detail: detail.into(), res: res.into() };
+        assert_eq!(outcome(&e("ai_use", true, "", "ssh: df -h")), "ok");
+        assert_eq!(outcome(&e("ai_use", false, "err", "ssh: grep x · код выхода: 1")), "err");
+        assert_eq!(outcome(&e("ai_use", false, "deny", "ssh: ls · вне выданного доступа")), "deny");
+        // Старые строки действий агента: причина дописана в подробность.
+        assert_eq!(outcome(&e("ai_use", false, "", "ssh: grep x · код выхода: 1")), "err");
+        assert_eq!(outcome(&e("ai_use", false, "", "ssh: sleep 99 · 30 с · прервано по пределу")), "err");
+        assert_eq!(outcome(&e("ai_use", false, "", "key_deploy:  · root@192.0.2.7: Permission denied (publickey)")), "err");
+        assert_eq!(outcome(&e("ai_use", false, "", "ssh: tail -f x · Не запускаю: `tail -f` не кончается")), "deny");
+        assert_eq!(outcome(&e("ai_use", false, "", "reveal: · доступ для ИИ не выдан")), "deny");
+        assert_eq!(outcome(&e("ai_use", false, "", "ssh: ls · записи «Стенд» нет в пределах выданного доступа")), "deny");
+        assert_eq!(outcome(&e("ai_use", false, "", "move: a → Б · владелец не подтвердил перенос")), "deny");
+        assert_eq!(outcome(&e("ai_use", false, "", "mail_search: box Sent · папка «Sent» не найдена")), "err");
+        assert_eq!(outcome(&e("ai_use", false, "", "add: · нужно имя записи")), "err");
+        // Прочие события: операция — ошибка, остальное — отказ, как раньше.
+        assert_eq!(outcome(&e("git_sync", false, "", "")), "err");
+        assert_eq!(outcome(&e("mail_send", false, "", "")), "err");
+        assert_eq!(outcome(&e("unlock", false, "", "")), "deny");
+        assert_eq!(outcome(&e("ssh_sign", false, "", "")), "deny");
+        assert_eq!(outcome(&e("declined", false, "", "")), "deny");
+    }
+
+    /// Итог при записи: названный вызывающим, иначе отметка отказа этого
+    /// запроса, иначе вид события; удача итога не несёт.
+    #[test]
+    fn itog_pri_zapisi() {
+        refuse_reset();
+        assert_eq!(fail_res("mail_send", true, ""), "");
+        assert_eq!(fail_res("mail_send", false, ""), "err", "шлюз не отказывал — сбой отправки");
+        assert_eq!(fail_res("unlock", false, ""), "", "не знаем — при чтении это отказ");
+        assert_eq!(fail_res("ai_use", false, "err"), "err");
+        refuse_mark();
+        assert_eq!(fail_res("mail_send", false, ""), "deny", "отказал шлюз или владелец");
+        assert_eq!(fail_res("ai_use", false, "err"), "err", "названный итог важнее отметки");
+        refuse_reset();
+        assert!(!refuse_seen());
+        // Поле не раздувает журнал и не ломает чтение старых строк.
+        let line = serde_json::to_string(&Entry { ts: 1, ev: "copy".into(), target: "a.example".into(),
+            client: String::new(), how: String::new(), ok: true, detail: String::new(), res: String::new() }).unwrap();
+        assert!(!line.contains("res"), "{line}");
+        let old: Entry = serde_json::from_str(r#"{"ts":10,"ev":"ai_use","client":"ai:A · x","ok":false,"detail":"ssh: false · код выхода: 1"}"#).unwrap();
+        assert_eq!(outcome(&old), "err");
+    }
+
 }

@@ -245,7 +245,11 @@ class _GateScreenState extends State<GateScreen> {
     final quarrel = !ok && code == 'e_many_keys';
     // «Ключ вынимали» и «не дождались касания» — не отказ PIN: попытка
     // цела, и красный заголовок «PIN не принят» здесь врал (ревизия).
-    final gentle = !ok && (code == 'e_card_gone' || code == 'e_touch');
+    // То же — падение помощника Рутокена и длина PIN вне границ токена:
+    // до сверки PIN не дошло.
+    final gentle = !ok &&
+        (code == 'e_card_gone' || code == 'e_touch' ||
+            code == 'e_rt_helper' || code == 'e_rt_pin_len');
     // Карта отвергла PIN из Touch ID — копия устарела (PIN сменили).
     // Выбрасываем сразу: следующая подстановка сожгла бы ещё попытку.
     final bioWasStale = !ok && !quarrel && !gentle && _fromBio;
@@ -398,8 +402,8 @@ class _GateScreenState extends State<GateScreen> {
             dense: dense,
             // У токена PIN бывает и 8 цифр (заводской 12345678) — жёсткая
             // шестёрка отправляла обрезанный PIN и жгла попытку (ревизия).
-            length: m.status.isToken ? 12 : 6,
-            minLength: m.status.isToken ? 6 : null,
+            length: m.status.isToken ? rtPinCurMax : 6,
+            minLength: m.status.isToken ? rtPinMin : null,
             onComplete: (d) {
               _fromBio = false;
               _submit(d);

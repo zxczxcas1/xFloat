@@ -1,7 +1,9 @@
-// Оболочка приложения: статус-строка, рельс, панели с направленным
-// переходом — по сетке прототипа. Ширина ОКНА решает раскладку.
+// Оболочка приложения: рельс и панели с направленным переходом — по
+// сетке прототипа. Ширина ОКНА решает раскладку. Ключ в порту и
+// «Заблокировать» живут в заголовке окна (KeyStrip, см. ниже).
 
 import 'package:material_ui/material_ui.dart';
+import 'package:window_manager/window_manager.dart' show DragToMoveArea;
 
 import '../app_model.dart';
 import '../i18n.dart';
@@ -159,10 +161,7 @@ class _ShellState extends State<Shell> {
         _ => SetPane(model: widget.model, settings: widget.settings, compact: compact),
       };
 
-      return Column(children: [
-        _Status(model: widget.model, compact: compact),
-        Expanded(
-          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             Rail(
               top: [
                 for (final b in _blocks)
@@ -223,17 +222,14 @@ class _ShellState extends State<Shell> {
                 ),
               ),
             ),
-          ]),
-        ),
-      ]);
+          ]);
     });
   }
 }
 
-class _Status extends StatelessWidget {
+class KeyStrip extends StatelessWidget {
   final AppModel model;
-  final bool compact;
-  const _Status({required this.model, required this.compact});
+  const KeyStrip({super.key, required this.model});
 
   /// Вернуть связь с картой: тот же PIN, тот же Vault — просто новое
   /// соединение. Vault не запираем и заново не открываем: он в памяти и
@@ -254,88 +250,143 @@ class _Status extends StatelessWidget {
     toast(context, ok ? tr('card_back') : (model.lastError ?? tr('e_pin_bad')));
   }
 
+  static double _w(String s, TextStyle st) => (TextPainter(
+          text: TextSpan(text: s, style: st), textDirection: TextDirection.ltr, maxLines: 1)
+        ..layout())
+      .width;
+
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).extension<Tk>()!;
     final st = model.status;
-    return Container(
-      padding: EdgeInsets.symmetric(
-          horizontal: compact ? 13 : 18, vertical: compact ? 10 : 12),
-      decoration: BoxDecoration(
-        color: t.surf2.withValues(alpha: .36),
-        border: Border(bottom: BorderSide(color: t.line)),
-      ),
-      child: Column(children: [
-        Row(children: [
-          // Марка железки видна на КАЖДОМ экране. Пульс на ней остался
-          // ровно для одного случая: сцену ожидания СВЕРНУЛИ руками, и
-          // тогда марка — единственное, что говорит «ключ всё ещё ждёт».
-          // Пока сцена открыта, пульсировать незачем: она поверх всего,
-          // и марка под ней не видна вовсе.
-          _PulseMark(
-            active: model.awaitingTouch && model.touchHidden,
-            child: Container(
-              width: 32, height: 32,
-              decoration: BoxDecoration(
-                color: t.accWash,
-                borderRadius: BorderRadius.circular(9),
-                border: Border.all(color: t.accDim),
+    // Сцену ожидания СВЕРНУЛИ руками — тогда знак в заголовке единственное,
+    // что говорит «ключ всё ещё ждёт». Пока сцена открыта, она поверх всего.
+    final touch = model.awaitingTouch && model.touchHidden;
+    // Ключ называется по тому, ЧТО в порту, а не по одной выбранной
+    // модели: точной модели служба не сообщает, поэтому называем породу.
+    final brand = tr(st.isToken ? 'brand_rt' : 'brand_yk');
+    final serial = st.serial ?? '';
+    final bStyle = ui(t, 11.5, weight: 600);
+    final sStyle = mono(t, 10.5, color: t.ink3);
+    final lStyle = ui(t, 11.5, color: t.ink2);
+    return LayoutBuilder(builder: (context, box) {
+      const markW = 7.0 + 7;
+      final headW = markW + _w(brand, bStyle);
+      final serialW = serial.isEmpty ? 0.0 : 6 + _w(serial, sStyle);
+      final lockW = _BarBtn.pad * 2 + 12 + 5 + _w(tr('lock'), lStyle);
+      final pinW = st.cardReady
+          ? 0.0
+          : 6 + _BarBtn.pad * 2 + 12 + 5 + _w(tr('card_taken_chip'), lStyle);
+      const gap = 6.0;
+      final need = headW + pinW + gap;
+      final lockText = need + lockW <= box.maxWidth;
+      final showSerial = serial.isNotEmpty && need + serialW + lockW <= box.maxWidth;
+      return Row(mainAxisSize: MainAxisSize.min, children: [
+        Flexible(
+          // Имя ключа — не кнопка: за него окно тянется, как за пустое
+          // место заголовка.
+          child: DragToMoveArea(
+          child: Tooltip(
+            message: [brand, if (serial.isNotEmpty) serial, if (st.fw != null) st.fw!].join(' · '),
+            waitDuration: const Duration(milliseconds: 400),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              SizedBox(
+                width: 7 + 7,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: touch
+                      ? _PulseMark(active: true, child: Ic('touch', 12, t.acc))
+                      // Точка — связь с ключом: зелёная, пока наша; жёлтая,
+                      // когда её забрал другой процесс (рядом «Нужен PIN»).
+                      : Container(
+                          width: 7, height: 7,
+                          decoration: BoxDecoration(
+                              shape: BoxShape.circle, color: st.cardReady ? t.ok : t.warn)),
+                ),
               ),
-              child: Center(
-                  child: Ic(
-                      model.awaitingTouch && model.touchHidden ? 'touch' : 'key',
-                      17, t.acc)),
-            ),
-          ),
-          SizedBox(width: compact ? 9 : 12),
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              // Железка называется по тому, ЧТО в порту, а не по одной
-              // выбранной модели.
-              //
-              // Здесь было зашито «YubiKey 5C NFC» — и так подписывался
-              // любой ключ и любой Рутокен, на самом видном месте окна,
-              // на каждом экране. Точной модели служба не сообщает
-              // (серийник и прошивку — да, модель нет), поэтому называем
-              // породу: врать про «5C NFC» хуже, чем не знать вовсе.
-              Text(tr(st.isToken ? 'brand_rt' : 'brand_yk'),
-                  style: ui(t, compact ? 11.5 : 12.5, weight: 600),
-                  overflow: TextOverflow.ellipsis),
-              Text('${st.serial ?? '—'} · ${st.fw ?? '—'}',
-                  style: mono(t, 10.5, color: t.ink3),
-                  overflow: TextOverflow.ellipsis),
+              Flexible(
+                child: Text(brand, style: bStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+              if (showSerial) ...[
+                const SizedBox(width: 6),
+                Text(serial, style: sStyle, maxLines: 1),
+              ],
             ]),
           ),
-          // Зелёной плашки «Разблокировано» здесь больше нет: окно
-          // открыто — значит разблокировано, и повторять это незачем.
-          // Осталось то, о чём молчать нельзя: соединение с картой могло
-          // уйти к чужому процессу уже ПОСЛЕ ввода PIN, и тогда всё, что
-          // идёт к карте, откажет. Это не плашка, а кнопка: одно
-          // нажатие, PIN, и связь снова наша.
-          if (!st.cardReady) ...[
-            Tooltip(
-              message: tr('card_taken_hint'),
-              child: Btn(tr('card_taken_chip'), icon: 'key',
-                  onTap: () => _reverify(context)),
-            ),
-            const SizedBox(width: 7),
-          ],
-          // Чипа «Коснитесь ключа…» здесь больше нет. Он жил в шапке, а
-          // шторка правки рисуется выше и затемняет её: человек жал
-          // «Сохранить» и не видел единственного сигнала вовсе. Теперь об
-          // ожидании говорит сцена поверх всего окна — см. TouchLayer.
-          // Кнопка ОТКРЫВАЕТ раздел синхронизации; звать её
-          // «Синхронизировать» значило обещать прогон, которого нет
-          // (ревизия): одно слово стояло на двух разных действиях.
-          if (!compact) ...[
-            Btn(tr('gs_open_btn'), icon: 'globe',
-                onTap: () => model.openTab(Tabs.work)),
-            const SizedBox(width: 7),
-          ],
-          Btn(tr('lock'), onTap: model.lock),
-        ]),
-      ]),
+          ),
+        ),
+        // Соединение с картой могло уйти к чужому процессу уже ПОСЛЕ
+        // ввода PIN, и тогда всё, что идёт к карте, откажет. Молчать об
+        // этом нельзя: одно нажатие, PIN, и связь снова наша.
+        if (!st.cardReady) ...[
+          const SizedBox(width: gap),
+          _BarBtn('key', label: tr('card_taken_chip'), tip: tr('card_taken_hint'),
+              warn: true, onTap: () => _reverify(context)),
+        ],
+        const SizedBox(width: gap),
+        _BarBtn('lock', label: lockText ? tr('lock') : null, tip: lockText ? null : tr('lock'),
+            onTap: model.lock),
+      ]);
+    });
+  }
+}
+
+/// Кнопка заголовка окна: ростом с его родные (24 px), тихая — подсветка
+/// только под мышью. `warn` — о ней надо знать: жёлтая рамка всегда.
+class _BarBtn extends StatefulWidget {
+  static const double pad = 7;
+  final String icon;
+  final String? label;
+  final String? tip;
+  final bool warn;
+  final VoidCallback onTap;
+  const _BarBtn(this.icon, {this.label, this.tip, this.warn = false, required this.onTap});
+
+  @override
+  State<_BarBtn> createState() => _BarBtnState();
+}
+
+class _BarBtnState extends State<_BarBtn> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).extension<Tk>()!;
+    final fg = widget.warn ? t.warn : (_hover ? t.ink : t.ink2);
+    final core = MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          height: 24,
+          padding: const EdgeInsets.symmetric(horizontal: _BarBtn.pad - 1),
+          decoration: BoxDecoration(
+            color: widget.warn
+                ? t.warn.withValues(alpha: _hover ? .22 : .13)
+                : (_hover ? t.ink.withValues(alpha: .1) : Colors.transparent),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(
+                color: widget.warn ? t.warn.withValues(alpha: .5) : Colors.transparent),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Ic(widget.icon, 12, fg),
+            if (widget.label != null) ...[
+              const SizedBox(width: 5),
+              Text(widget.label!, maxLines: 1, style: ui(t, 11.5, color: fg)),
+            ],
+          ]),
+        ),
+      ),
     );
+    return widget.tip == null
+        ? core
+        : Tooltip(
+            message: widget.tip!,
+            waitDuration: const Duration(milliseconds: 400),
+            child: core);
   }
 }
 

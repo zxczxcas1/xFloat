@@ -80,7 +80,7 @@ void ensureSshHost(String host, String user, int port) =>
         '  IdentityAgent "${sshCfgForm(sshAgentSocket())}"', host);
 
 /// Переписать управляемый блок без новых хостов — при запуске окна, чтобы
-/// блок старой версии получил хвост удержания соединений.
+/// блок старой версии получил свежий хвост (соединения агентов, удержание).
 void syncSshBlock() {
   try {
     _writeSshBlock(null, null);
@@ -91,26 +91,35 @@ void syncSshBlock() {
 /// какого-либо агента действует доступ с «одним касанием».
 const _sshHold = '~/.ssh/xfloat-cm';
 
-void _writeSshBlock(String? entry, String? host) {
-  final markBeg = '# >>> xFloat — управляется приложением, не правьте >>>';
-  final markEnd = '# <<< xFloat <<<';
-  final f = File('${_home()}/.ssh/config');
-  var text = f.existsSync() ? f.readAsStringSync() : '';
+const _sshMarkBeg = '# >>> xFloat — управляется приложением, не правьте >>>';
+const _sshMarkEnd = '# <<< xFloat <<<';
+
+/// Новый текст ~/.ssh/config с управляемым блоком xFloat — или `null`,
+/// если писать нечего (блока нет и добавлять нечего).
+///
+/// [entry]/[host] — запись `Host …`, которую надо добавить или заменить;
+/// [agents] — на этом компьютере есть каталог соединений агентов (к xFloat
+/// подключали ИИ): тогда блок заводим и без записей — ради строки
+/// соединений; [windows] — там нет общих соединений ssh, хвост не пишем.
+String? sshConfigWithBlock(String before,
+    {String? entry, String? host, required bool agents, required bool windows}) {
+  var text = before;
   // Достаём текущий управляемый блок (если есть).
   var managed = '';
-  final b = text.indexOf(markBeg);
+  final b = text.indexOf(_sshMarkBeg);
   if (b >= 0) {
-    final e = text.indexOf(markEnd, b);
+    final e = text.indexOf(_sshMarkEnd, b);
     if (e >= 0) {
-      managed = text.substring(b + markBeg.length, e).trim();
-      text = (text.substring(0, b) + text.substring(e + markEnd.length)).trim();
+      managed = text.substring(b + _sshMarkBeg.length, e).trim();
+      text = (text.substring(0, b) + text.substring(e + _sshMarkEnd.length)).trim();
     }
   }
-  if (b < 0 && entry == null) return; // блока нет и добавлять нечего
-  // Хвост удержания пересобираем всегда заново.
-  final m = managed.indexOf('\nMatch host ');
+  final tail = !windows;
+  if (b < 0 && entry == null && !(agents && tail)) return null;
+  // Хвост (соединения агентов и удержание) пересобираем всегда заново.
+  final m = managed.indexOf('\nMatch ');
   if (m >= 0) managed = managed.substring(0, m).trim();
-  if (managed.startsWith('Match host ')) managed = '';
+  if (managed.startsWith('Match ')) managed = '';
   if (entry != null && host != null) {
     final blocks = managed.split(RegExp(r'\n\s*\n'))
         .where((x) => x.trim().isNotEmpty && !x.trimLeft().startsWith('Host $host\n') &&
@@ -118,26 +127,57 @@ void _writeSshBlock(String? entry, String? host) {
         .toList();
     managed = [...blocks, entry].join('\n\n').trim();
   }
+  final route = !tail
+      ? ''
+      : 'Match exec "test -x $_sshHold/.ssh-route && $_sshHold/.ssh-route ssh-route \'%h\' \'%p\' \'%r\'"\n'
+          '  ControlMaster no\n'
+          '  ControlPath $_sshHold/h-%r@%h:%p';
   final hosts = [
     for (final x in RegExp(r'^Host (\S+)', multiLine: true).allMatches(managed)) x.group(1)!
   ];
   // Windows: Win32-OpenSSH не умеет мастер-соединений (ControlMaster),
-  // а `test` там нет — хвост удержания не пишем вовсе.
-  final hold = hosts.isEmpty || Platform.isWindows
+  // а `test` там нет — хвост не пишем вовсе.
+  final hold = hosts.isEmpty || !tail
       ? ''
-      : '\n\nMatch host ${hosts.join(',')} exec "test -e $_sshHold/.on"\n'
+      : 'Match host ${hosts.join(',')} exec "test -e $_sshHold/.on"\n'
           '  ControlMaster auto\n'
           '  ControlPath $_sshHold/%C\n'
           // До конца доступа: закрывает служба (отзыв, срок, перезапуск).
           // 4 часа простоя рвали ночные работы агентов — снова касание.
           '  ControlPersist yes';
-  final out = '${text.isEmpty ? '' : '$text\n\n'}$markBeg\n$managed$hold\n$markEnd\n';
+  final body = [managed, route, hold].where((x) => x.isNotEmpty).join('\n\n');
+  // Хвост чужой части файла — без лишних пустых строк перед блоком.
+  final head = text.trimRight();
+  return '${head.isEmpty ? '' : '$head\n\n'}$_sshMarkBeg\n$body\n$_sshMarkEnd\n';
+}
+
+void _writeSshBlock(String? entry, String? host) {
+  final f = File('${_home()}/.ssh/config');
   final before = f.existsSync() ? f.readAsStringSync() : '';
-  if (out == before) return;
+  final out = sshConfigWithBlock(before,
+      entry: entry,
+      host: host,
+      agents: Directory('${_home()}/.ssh/xfloat-cm').existsSync(),
+      windows: Platform.isWindows);
+  if (out == null || out == before) return;
   f.parent.createSync(recursive: true);
-  f.writeAsStringSync(out);
-  // Windows: права — ACL профиля; chmod там нет.
-  if (!Platform.isWindows) Process.runSync('chmod', ['600', f.path]);
+  // Одним переименованием, не поверх: ssh читает конфиг построчно, и
+  // агент может запустить его в ту же секунду. Файл, переписанный под
+  // читающим ssh, тот разбирает с середины и падает. Ссылку (dotfiles)
+  // не трогаем — меняем сам файл.
+  final real = f.existsSync() ? f.resolveSymbolicLinksSync() : f.path;
+  final tmp = File('${File(real).parent.path}/.config.xfloat-$pid');
+  try {
+    tmp.writeAsStringSync(out, flush: true);
+    // Windows: права — ACL профиля; chmod там нет.
+    if (!Platform.isWindows) Process.runSync('chmod', ['600', tmp.path]);
+    tmp.renameSync(real);
+  } catch (_) {
+    try {
+      tmp.deleteSync();
+    } catch (_) {/* временного файла уже нет */}
+    rethrow;
+  }
 }
 
 /// Белый список клиентов сокета. Его удаление — аварийный выход из
@@ -662,7 +702,9 @@ Future<void> restartAfterUpdate() async {
     // Службу поднимает сторож xfloat-agentw.exe через три секунды после
     // её выхода — достаточно её завершить. Окно — заново собой же.
     await Process.run('taskkill', ['/F', '/IM', 'xfloat-agent.exe']);
-    await Process.start(Platform.resolvedExecutable, const [],
+    // --restart: новая копия подождёт, пока эта выйдет, — иначе страж
+    // «одно окно» (windows/runner/main.cpp) принял бы её за вторую.
+    await Process.start(Platform.resolvedExecutable, const ['--restart'],
         mode: ProcessStartMode.detached);
     exit(0);
   }

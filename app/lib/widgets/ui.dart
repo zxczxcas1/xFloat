@@ -639,23 +639,48 @@ class _RingPainter extends CustomPainter {
 
 
 /// Поле поиска с крестиком сброса.
+///
+/// Необязательные [controller] и [focusNode] — когда полем управляет экран:
+/// «Секреты» ставят в него курсор при показе и по Cmd/Ctrl+F, очищают по
+/// Esc. [autofocus] — курсор в поле сразу; [trail] — мелкая подпись у
+/// правого края пустого поля (подсказка сочетания клавиш).
 class FindField extends StatefulWidget {
   final String hint;
   final String initial;
   final ValueChanged<String> onChanged;
+  final TextEditingController? controller;
+  final FocusNode? focusNode;
+  final bool autofocus;
+  final String? trail;
   const FindField(
-      {super.key, required this.hint, this.initial = '', required this.onChanged});
+      {super.key, required this.hint, this.initial = '', required this.onChanged,
+       this.controller, this.focusNode, this.autofocus = false, this.trail});
 
   @override
   State<FindField> createState() => _FindFieldState();
 }
 
 class _FindFieldState extends State<FindField> {
-  late final _ctrl = TextEditingController(text: widget.initial);
+  TextEditingController? _own;
+  TextEditingController get _ctrl =>
+      widget.controller ?? (_own ??= TextEditingController(text: widget.initial));
+
+  @override
+  void initState() {
+    super.initState();
+    // Поле могли очистить снаружи (Esc, «Сбросить») — крестик и подпись
+    // у края обязаны это заметить.
+    widget.controller?.addListener(_ext);
+  }
+
+  void _ext() {
+    if (mounted) setState(() {});
+  }
 
   @override
   void dispose() {
-    _ctrl.dispose();
+    widget.controller?.removeListener(_ext);
+    _own?.dispose();
     super.dispose();
   }
 
@@ -671,6 +696,8 @@ class _FindFieldState extends State<FindField> {
       height: 34,
       child: TextField(
         controller: _ctrl,
+        focusNode: widget.focusNode,
+        autofocus: widget.autofocus,
         onChanged: _set,
         style: ui(t, 12.5),
         cursorColor: t.acc,
@@ -683,7 +710,12 @@ class _FindFieldState extends State<FindField> {
           ),
           prefixIconConstraints: const BoxConstraints(minWidth: 35, minHeight: 15),
           suffixIcon: _ctrl.text.isEmpty
-              ? null
+              ? (widget.trail == null
+                  ? null
+                  : Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      child: Text(widget.trail!, style: mono(t, 10.5, color: t.ink3)),
+                    ))
               : GestureDetector(
                   onTap: () {
                     _ctrl.clear();
@@ -729,6 +761,11 @@ ButtonStyle _ddItem(Tk t) => MenuItemButton.styleFrom(
       overlayColor: t.surf3,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
     );
+
+/// Вид выпадающего меню и его пункта — для меню, собранных в экране
+/// (папки «Секретов»): тот же, что у [PickDd].
+MenuStyle ddMenuStyle(Tk t) => _ddStyle(t);
+ButtonStyle ddItemStyle(Tk t) => _ddItem(t);
 
 /// Выпадающий выбор одного пункта (группировка, сортировка).
 class PickDd extends StatelessWidget {

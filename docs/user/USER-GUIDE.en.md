@@ -71,10 +71,16 @@ tabs you do not need: "Settings" → "This computer" → "What to show".
 
 ### Secrets — all records
 
-- **"Add"** creates a record. Search, the "All", "Favorites" and "Recent"
-  chips and folders narrow the list.
-- **"Sign in"** opens the site or the connection. **"Copy"** puts the
-  password on the clipboard. **"2FA code"** is a one-time sign-in code.
+- **"Add"** creates a record. Search, the type chips, "All folders",
+  "Attention" and "Not checked" narrow the list. "Favorites" and "Recent"
+  are at the top.
+- **"Sign in"** opens the site or the connection. The two-sheets icon in a
+  row puts the password on the clipboard. **"2FA code"** is a one-time
+  sign-in code.
+- From the keyboard: the cursor starts in the search field (Cmd+F or
+  Ctrl+F brings it back), arrows move through records, Enter copies the
+  password, Cmd+Enter or Ctrl+Enter signs in.
+- Which key is in use and "Lock" are in the window title.
 - **"Share"** sends the record to a person, **"Edit"** opens its form.
 - The slider button next to "Add": "Check passwords", "Import from
   Bitwarden", "Import .p12", "Backup under phrase", "Tidy up".
@@ -92,6 +98,22 @@ tabs you do not need: "Settings" → "This computer" → "What to show".
   deletes mail permanently — only to the mailbox trash.
 - Agents read only what is opened to them. A message or an email in your
   name is sent only after you confirm it.
+- An agent's email can be formatted (tables, lists, links) and carry
+  files. Before it is sent you see the recipients, the subject, the names
+  and sizes of the attachments and the start of the text — what the
+  recipient will see. Scripts, forms and images loaded by link do not
+  pass into such emails.
+- An agent can also save and read files and photos from the Telegram
+  chats opened to it, and send its own only after you confirm: you see
+  the chat, the file names and sizes. It does not get what the sender
+  forbade saving, nor password transfer files (`.xfs`).
+- An agent's reply lands in the same conversation as the original
+  message. An agent can replace its own draft with a new version: the old
+  one goes to the mailbox trash. A draft you edited yourself is left
+  alone.
+- An agent can save the attachments of messages opened to it to a file —
+  the journal names each one. Searching all folders at once is for an
+  agent that has the whole mailbox; spam and trash are not searched.
 - The bot marked "xFloat notifications" is never given to agents: you
   confirm access through it.
 
@@ -106,6 +128,25 @@ tabs you do not need: "Settings" → "This computer" → "What to show".
 - **"Journal"** — what was given, to whom and when.
 - An agent uses a secret (signs in to a server, runs a command), but does
   not see the password itself unless you allowed showing it.
+- **Server pass.** Together with a "one touch" grant (the same as "Full
+  access") the key signs a temporary pass for the agent. With it the
+  agent's plain `ssh` signs in to the servers from the granted records by
+  itself — no PIN and no touches until you revoke the access. The agent's
+  line shows "server pass". Revoke the access and the pass is destroyed
+  and the sessions it opened are closed. The pass lives only in xFloat's
+  memory: the agent never receives it and cannot hand it to another
+  server or another program.
+- For a server to accept the pass, its `authorized_keys` has a
+  `cert-authority` line with your key and the name of this login next to
+  the key itself. xFloat adds it on the agent's first
+  visit (by the key or by the record's password) and when it deploys the
+  key to a server; it leaves network gear alone and does not bring back a
+  line you removed. In
+  the server's key list it is marked "agent pass". The pass covers only
+  the logins of the granted access: other servers will not accept it. A
+  server record added after the grant gets into the pass with the next
+  grant. Where the pass is not supported, xFloat opens the connection and
+  types the record's password itself.
 
 ### Web, Servers, Remote desktops, Folders, API and databases — logins by type
 
@@ -138,17 +179,19 @@ tabs you do not need: "Settings" → "This computer" → "What to show".
 
 ### Keys — your key, backup key, recovery code
 
-- Connected keys: which one is in use and how many PIN attempts are left.
-  "Change the PIN" is on the key in use.
-- **"Set up a backup key"** → "Add": a second key with the same Vault. A
-  backup shows whether it has fallen behind; "Update the backup" brings in
-  the latest changes.
-- **"Recovery code"** → "Create a code": 24 words, write them down on
-  paper. "Verify code" changes nothing.
-- Also: "Move" to another key, "Set up" a new key (it will be erased),
-  "Merge keys"; on a Mac, "Set up sign-in" to the computer with the key
-  only (the order — [runbook-smartcard-only.en.md](runbook-smartcard-only.en.md)).
-- **"I lost a key"** is at the very bottom; see [section 8](#8-if-something-is-wrong).
+- Each connected key is one row: which one is in use, which is the backup
+  and when it was last merged. "Change the PIN" is on the key in use,
+  "Update" is on the backup (it brings in the latest changes). Click the
+  row ("details") for the key's properties and its other actions.
+- Below is the "What you can do" list, one row per task:
+  - **"Set up a backup key"** — a second key with the same Vault.
+  - **"Recovery code on paper"** — 24 words, write them down on paper. The
+    row shows whether the code is written down; once it is, the row opens
+    a check that changes nothing.
+  - **"Merge two keys"**, **"Move to another key"**, **"Set up a new
+    key"** (it will be erased); on a Mac, **"macOS login with the key
+    only"** (the order — [runbook-smartcard-only.en.md](runbook-smartcard-only.en.md)).
+- **"Key lost"** is the last row, in red; see [section 8](#8-if-something-is-wrong).
 
 ### People — who you shared what with
 
@@ -205,6 +248,9 @@ theme, scale, language and the settings of this computer.
 - **"This computer"** — "How to open", "Appearance", "Reminders" and "What
   to show".
 - **"Service"** — "Updates", "Usage log", "Maintenance".
+  A failure in the log has two different words: "ERROR" — xFloat did its
+  part, but the command, the server or the network failed; "DENIED" —
+  xFloat itself or you refused. The "Refusals" filter shows refusals only.
 
 ## 4. Tray icon
 
@@ -212,6 +258,14 @@ theme, scale, language and the settings of this computer.
   when the last sync was.
 - "Sync now" — do not wait for the next sync.
 - "Lock" or "Unlock…", "Show window".
+- The "The key asks for the PIN" notification — the link to the key was
+  interrupted (the computer slept, another program took it) and the PIN
+  check on the key was reset. The Vault is open, but sync and SSH key login
+  are waiting: open the window and press "PIN needed". Sync resumes by
+  itself.
+- The "An agent is waiting for the PIN" notification — an AI agent with
+  granted access needs the Vault open. It comes once, until the next
+  unlock.
 - A closed window folds into the icon and the service keeps running. To
   turn everything off — "Stop the service and quit".
 
@@ -286,8 +340,8 @@ contain no secret values.
   into the computer itself.
 - A detailed check — "Settings" → "Service" → "Maintenance" →
   "Diagnostics".
-- **A key is lost:** open the Vault with the backup key, then "Keys" → "I
-  lost a key" → "Reissue". The lost key will open nothing new, but whatever
+- **A key is lost:** open the Vault with the backup key, then "Keys" →
+  "Key lost" → "Reissue". The lost key will open nothing new, but whatever
   was already on it must be changed on the services themselves — the list
   shows up in "Password rotation".
 - Without a backup key and a recovery code, losing the key means losing the

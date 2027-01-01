@@ -8,6 +8,11 @@ import '../theme.dart';
 import 'key_stage.dart';
 import 'ui.dart';
 
+
+const rtPinMin = 4;
+const rtPinCurMax = 12;
+const rtPinNewMax = 8;
+
 class PinPad extends StatefulWidget {
   final int length;
   /// Сколько цифр ДОСТАТОЧНО. Задан — ввод переменной длины: набрали не
@@ -370,8 +375,8 @@ Future<List<int>?> askPin(BuildContext context, String title, String sub,
                 style: ui(t, 12.5, color: t.ink2), textAlign: TextAlign.center),
             const SizedBox(height: 18),
             PinPad(
-                length: token ? 12 : 6,
-                minLength: token ? 6 : null,
+                length: token ? rtPinCurMax : 6,
+                minLength: token ? rtPinMin : null,
                 onComplete: (d) => Navigator.of(context).pop(d)),
             const SizedBox(height: 12),
             Btn(tr('cancel'), quiet: true, onTap: () => Navigator.of(context).pop()),

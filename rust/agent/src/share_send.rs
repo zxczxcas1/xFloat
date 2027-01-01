@@ -817,17 +817,33 @@ impl Outcome {
 
 /// Временный каталог с файлом передачи; стирается, когда выходит из
 /// области — чем бы ни кончилась отправка.
-struct TmpFile(PathBuf);
+pub(crate) struct TmpFile(PathBuf);
 
 impl TmpFile {
     fn write(root: &Path, bytes: &[u8]) -> Result<(TmpFile, PathBuf), String> {
+        TmpFile::write_as(root, FILE_NAME, bytes)
+    }
+
+    /// Стереть каталоги, забытые прошлым запуском службы.
+    pub(crate) fn sweep(root: &Path) {
+        for f in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let n = f.file_name().to_string_lossy().into_owned();
+            if n.strip_prefix("outbox-").is_some_and(|h| h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit())) {
+                let _ = std::fs::remove_dir_all(f.path());
+            }
+        }
+    }
+
+    /// `name` — уже безопасное имя (`mcp::safe_file_name`): его увидит
+    /// получатель.
+    pub(crate) fn write_as(root: &Path, name: &str, bytes: &[u8]) -> Result<(TmpFile, PathBuf), String> {
         use std::io::Write as _;
         use crate::plat::fs::{DirBuilderExt, OpenOptionsExt};
         let dir = root.join(format!("outbox-{:016x}", rand::random::<u64>()));
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
             .map_err(|e| crate::f2!("временный файл: {e}", "temporary file: {e}"))?;
         let guard = TmpFile(dir.clone());
-        let file = dir.join(FILE_NAME);
+        let file = dir.join(name);
         let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&file)
             .map_err(|e| crate::f2!("временный файл: {e}", "temporary file: {e}"))?;
         f.write_all(bytes).map_err(|e| crate::f2!("временный файл: {e}", "temporary file: {e}"))?;

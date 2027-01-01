@@ -675,15 +675,37 @@ fn body_bytes(b: &Body) -> &[u8] {
 }
 
 /// Времянка тела: 0600 в каталоге службы, стирается в любом случае.
-struct TmpBody(std::path::PathBuf);
+/// Ею же ходят большие письма в Exchange (`mail_ews`).
+pub(crate) struct TmpBody(std::path::PathBuf);
 
 impl TmpBody {
     fn write(data: &[u8]) -> Result<TmpBody, String> {
+        TmpBody::write_as("google-up", data)
+    }
+
+    pub(crate) fn write_as(prefix: &str, data: &[u8]) -> Result<TmpBody, String> {
         let dir = crate::daemon::dir();
         let _ = std::fs::create_dir_all(&dir);
-        let p = dir.join(format!("google-up-{:016x}.bin", rand::random::<u64>()));
+        let p = dir.join(format!("{prefix}-{:016x}.bin", rand::random::<u64>()));
         write_private(&p, data).map_err(|e| f2!("времянка не записалась: {e}", "the temporary file was not written: {e}"))?;
         Ok(TmpBody(p))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// Стереть забытые времянки — при запуске службы, до первых запросов.
+    pub(crate) fn sweep() {
+        let Ok(rd) = std::fs::read_dir(crate::daemon::dir()) else { return };
+        for f in rd.flatten() {
+            let n = f.file_name().to_string_lossy().into_owned();
+            let ours = ["google-up-", "ews-up-"].iter().any(|p| n.strip_prefix(p).and_then(|r| r.strip_suffix(".bin"))
+                .is_some_and(|h| h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit())));
+            if ours {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
     }
 }
 

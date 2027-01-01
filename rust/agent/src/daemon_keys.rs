@@ -93,7 +93,7 @@ impl Daemon {
                     seen.push((login.clone(), id.clone(), name.clone(), k.fingerprint.clone()));
                 }
                 json!({"fingerprint": k.fingerprint, "alg": k.alg, "comment": k.comment,
-                       "ours": k.ours, "expiry": k.expiry,
+                       "ours": k.ours, "expiry": k.expiry, "pass": k.pass,
                        "who": who.kind(), "name": who.name(),
                        "person": match &who { Who::Person(id, _) => id.as_str(), _ => "" }})
             }).collect::<Vec<_>>()})

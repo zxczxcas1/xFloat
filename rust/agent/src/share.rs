@@ -11,6 +11,12 @@ use crate::daemon::t2;
 
 const MAGIC: &[u8; 4] = b"XFS1";
 const AAD: &[u8] = b"share-v1";
+/// Файл с секретами, закрытый фразой: передача или полный экспорт.
+/// Агентам такие не отдаём ни из почты, ни из Telegram.
+pub fn is_sealed(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_FULL)
+}
+
 /// v2 — карточка со всеми входами. Версия входит и в AAD: подменить байт
 /// версии в файле (выдать v2 за v1 и наоборот) — значит сломать подпись.
 const AAD_V2: &[u8] = b"share-v2";
