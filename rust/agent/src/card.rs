@@ -22,6 +22,19 @@ struct Session {
     /// это от «PIN не вводился вовсе» обязательно: человеку, который PIN
     /// вводил, второе — неправда, и оно не подсказывает, что делать.
     pin_lost: bool,
+    /// Когда связь последний раз проверяли обращением к карте.
+    seen: Option<std::time::Instant>,
+}
+
+/// Как часто признак «связь жива» проверяется самим ключом. Состояние
+/// спрашивают окно и расширение раз в секунду-полторы, и каждый вопрос
+/// доходил до карты: ключ мигал круглые сутки. Операции проверяют связь
+/// сами, поэтому опоздание признака ничего не открывает и не ломает.
+const PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Пора ли снова спросить сам ключ.
+fn probe_due(seen: Option<std::time::Instant>) -> bool {
+    seen.is_none_or(|t| t.elapsed() >= PROBE_EVERY)
 }
 
 /// PIN не вводили вовсе — надо разблокировать агент.
@@ -57,7 +70,7 @@ fn opened(slot: &mut Option<Session>) -> Result<&mut Session> {
         // Единая точка открытия — она же уважает AGENT_SERIAL и внятно
         // сообщает про «несколько ключей в портах» (см. token::open).
         let yk = crate::token::open()?;
-        *slot = Some(Session { yk, pin_ok: false, pin_lost: false });
+        *slot = Some(Session { yk, pin_ok: false, pin_lost: false, seen: None });
     }
     Ok(slot.as_mut().expect("только что положили"))
 }
@@ -313,7 +326,7 @@ pub fn verified_now() -> Option<bool> {
 /// чужой процесс, узнать об этом можно только на ошибке — и до первой
 /// ошибки признак «открыто» переживает соединение, к которому относится.
 /// Признак, который врёт ровно тогда, когда он важен, хуже отсутствующего,
-/// поэтому здесь платим одну APDU.
+/// поэтому здесь платим обращением к карте — не чаще [`PROBE_EVERY`].
 ///
 /// Проба не прошла — соединение больше не наше, и «PIN проверен» мы
 /// утверждать не вправе, что бы ни было причиной. Переподключаемся сразу,
@@ -325,9 +338,14 @@ pub fn still_verified() -> bool {
     if !s.pin_ok {
         return false;
     }
-    if s.yk.fetch_object(crate::token::OBJ_HEADER).is_ok() {
+    if !probe_due(s.seen) {
         return true;
     }
+    if s.yk.fetch_object(crate::token::OBJ_HEADER).is_ok() {
+        s.seen = Some(std::time::Instant::now());
+        return true;
+    }
+    s.seen = None;
     let _ = s.yk.reconnect();
     s.pin_lost = true;
     s.pin_ok = false;
@@ -337,4 +355,17 @@ pub fn still_verified() -> bool {
 /// Забыть соединение: ключ вынут либо агент заблокирован.
 pub fn forget() {
     *cell() = None;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn svyaz_proveryaem_ne_chashche_polminuty() {
+        use std::time::{Duration, Instant};
+        assert!(super::probe_due(None));
+        assert!(!super::probe_due(Some(Instant::now())));
+        if let Some(old) = Instant::now().checked_sub(super::PROBE_EVERY + Duration::from_secs(1)) {
+            assert!(super::probe_due(Some(old)));
+        }
+    }
 }

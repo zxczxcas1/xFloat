@@ -830,7 +830,7 @@ impl Daemon {
             .or_else(|| vault.records.iter().find(|r| r.desc.contains(&vpref)))?;
         let a = r.creds.iter().find(|a| !a.sshkey.is_empty())?;
         let pem = Zeroizing::new(a.sshkey.clone());
-        let line = ssh_key::PrivateKey::from_openssh(pem.as_str()).ok()?.public_key().to_openssh().ok()?;
+        let line = crate::sshkey::from_openssh(pem.as_str()).ok()?.public_key().to_openssh().ok()?;
         Some((r.name.clone(), pem, line))
     }
 

@@ -5,6 +5,22 @@
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Only the latest releases are listed here.
 
+## [0.4.67] — 2027-01-02
+
+### Changed
+- **The key no longer blinks when nothing happens.** Until the vault
+  changes, git sync (every 5 minutes) neither reads the key nor writes to
+  it. Before, every sync read the vault from the key and wrote the same
+  data back. A full check against the key runs once a day and on demand.
+- The window and the extension get the key state from the service's memory;
+  the key itself is asked a few times a minute instead of twice a second.
+
+### Fixed
+- **Every ECDSA SSH key can be imported.** One in 256 P-256 and P-384 keys
+  and every second P-521 key was rejected as unreadable.
+- An edit made while sync is uploading no longer drops out of the service's
+  memory until the next sync.
+
 ## [0.4.66] — 2027-01-01
 
 ### Changed
@@ -207,6 +223,22 @@ Only the latest releases are listed here.
 - Linux: the tray icon on GNOME, COSMIC and Unity.
 
 ## По-русски
+
+### [0.4.67] — 2027-01-02
+
+**Изменено**
+- **Ключ больше не мигает без дела.** Пока хранилище не изменилось, сверка
+  с git (раз в 5 минут) не читает ключ и не пишет на него. Раньше каждая
+  сверка читала хранилище с ключа и записывала то же самое обратно. Полная
+  сверка с ключом — раз в сутки и по кнопке.
+- Состояние ключа окно и расширение узнают из памяти службы; сам ключ
+  спрашиваем несколько раз в минуту, а не дважды в секунду.
+
+**Исправлено**
+- **Ключи SSH типа ECDSA читаются все.** Каждый 256-й ключ P-256 и P-384 и
+  каждый второй P-521 отвергался как нечитаемый.
+- Правка, сделанная во время отправки, больше не пропадает из памяти службы
+  до следующей сверки.
 
 ### [0.4.66] — 2027-01-01
 

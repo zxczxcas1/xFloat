@@ -1586,6 +1586,58 @@ fn agent_waits_notice(agent: &str) {
     crate::telegram::plain_notice(&format!("🤖 {title}\n{text}"));
 }
 
+/// Кривая обёртки на ключе — из памяти, с ключа не чаще раза в минуту.
+/// Меняется она только записью заголовка или сменой ключа в порту, а
+/// спрашивают её с каждым `status`, то есть раз в секунду.
+fn wrap_seen(
+    readers: usize,
+    read: impl FnOnce() -> Option<crate::wrap::Curve>,
+) -> Option<crate::wrap::Curve> {
+    type Seen = (usize, u64, std::time::Instant, Option<crate::wrap::Curve>);
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let gen = crate::vault::header_gen();
+    if let Some((r, g, at, cur)) = &*SEEN.lock().unwrap_or_else(|e| e.into_inner()) {
+        // Не прочиталось — пробуем чаще: ключ мог быть занят.
+        let keep = if cur.is_some() { 60 } else { 10 };
+        if *r == readers && *g == gen && at.elapsed() < Duration::from_secs(keep) {
+            return *cur;
+        }
+    }
+    let cur = read();
+    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((readers, gen, std::time::Instant::now(), cur));
+    cur
+}
+
+/// Когда синк последний раз сверялся с самим ключом, unix-секунды.
+/// Ноль — с запуска службы ещё ни разу.
+static SYNC_FULL_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Раз в сутки фоновый синк читает хранилище с ключа, даже если менять
+/// нечего; в остальное время хватает памяти открытой сессии.
+fn sync_full_due(now: u64) -> bool {
+    now.saturating_sub(SYNC_FULL_AT.load(std::sync::atomic::Ordering::Relaxed)) >= 86_400
+}
+
+/// Сводить ли без ключа: `Some`, если после слияния с присланным наше
+/// хранилище не меняется — тогда писать на ключ нечего. Не расшифровалось —
+/// `None`: причину назовёт полный путь.
+#[allow(clippy::type_complexity)]
+fn sync_quiet(
+    ours: Vault,
+    remote: Option<&[u8]>,
+    dek_n: &[u8; 32],
+) -> Option<(Option<crate::bundle::Bundle>, Vault, Vec<(String, crate::vault::Record)>)> {
+    let Some(bytes) = remote else { return Some((None, ours, Vec::new())) };
+    let b = crate::bundle::decode(bytes, dek_n).ok()?;
+    let m = Vault::merge(&ours, &b.vault);
+    if !m.vault.same(&ours) {
+        return None;
+    }
+    let conflicts = m.conflicts.into_iter().map(|c| (c.name, c.theirs)).collect();
+    Some((Some(b), m.vault, conflicts))
+}
+
 /// Отступ автосинка после неудач: минута, две, четыре, дальше раз в пять
 /// минут. Раньше потолок был полчаса — правка, не ушедшая из-за моргнувшей
 /// сети, ждала слишком долго (п. 24); каждую минуту вечно — шум в журнале,
@@ -2568,10 +2620,12 @@ impl Daemon {
                 // ответить окну «занято» как раз тогда, когда оно должно
                 // показать сцену касания. В этот миг стойкость обёртки
                 // не меняется — отдаём «не знаю», пока карта освободится.
-                let cur = if touching_now() {
+                let cur = if touching_now() || !present {
                     None
                 } else {
-                    card::with(|yk| Ok(crate::vault::read_header(yk)?.curve)).ok()
+                    wrap_seen(readers, || {
+                        card::with(|yk| Ok(crate::vault::read_header(yk)?.curve)).ok()
+                    })
                 };
                 let top = crate::provision::vault_curve();
                 json!({
@@ -4449,6 +4503,53 @@ impl Daemon {
             State::Unlocked { dek_n, .. } => dek_n.clone(),
             State::Locked => return locked(),
         };
+        // Всё, что после слияния: плейбуки, журнал, настройки и решение,
+        // отправлять ли. К ключу не ходит.
+        type Took = (Option<Vec<u8>>, Vault, usize, Vec<(String, crate::vault::Record)>,
+            crate::bundle::Applied, String);
+        let rest = |rb: Option<crate::bundle::Bundle>, merged: Vault, took: usize,
+                    conflicts: Vec<(String, crate::vault::Record)>| -> anyhow::Result<Took> {
+            let applied = match &rb {
+                Some(b) => crate::bundle::apply(
+                    b,
+                    if cfg.settings {
+                        crate::bundle::Settings::Shared
+                    } else {
+                        crate::bundle::Settings::No
+                    },
+                )?,
+                None => crate::bundle::Applied::default(),
+            };
+            let fresh = crate::bundle::collect(merged.copy())?;
+            let need_push = match &rb {
+                Some(b) => !crate::gitsync::same_content(b, &fresh),
+                None => true,
+            };
+            let out = if need_push {
+                Some(crate::bundle::encode(&fresh, &dek_session)?)
+            } else {
+                None
+            };
+            let host = rb.as_ref().map(|b| b.host.clone()).unwrap_or_default();
+            Ok((out, merged, took, conflicts, applied, host))
+        };
+        // Тихий путь: менять на ключе нечего — к ключу не идём вовсе.
+        //
+        // Раньше каждая сверка читала хранилище с ключа и тут же писала его
+        // обратно, даже когда не изменилось ничего: 200–300 полных записей в
+        // сутки, ключ мигал каждые пять минут, а его память изнашивается
+        // именно записью. Содержимое хранилища и так лежит в памяти открытой
+        // сессии — со своей правкой вместе.
+        let quiet = if reset || by_hand || sync_full_due(Self::now_secs()) {
+            None
+        } else {
+            let ours = match &*self.state.lock().unwrap() {
+                State::Unlocked { vault, .. } => vault.copy(),
+                State::Locked => return locked(),
+            };
+            sync_quiet(ours, remote.as_deref(), &dek_session)
+        };
+        let was_quiet = quiet.is_some();
         let work = |d: &mut dyn crate::device::Carrier| {
             let dek_n = dek_session.clone();
             // `reset` — осознанная перезапись репозитория нашим состоянием.
@@ -4479,11 +4580,12 @@ impl Daemon {
                     let m = Vault::merge(&ours, &b.vault);
                     let conflicts: Vec<_> =
                         m.conflicts.into_iter().map(|c| (c.name, c.theirs)).collect();
-                    d.persist(&m.vault, &dek_n)?;
+                    if !m.vault.same(&ours) {
+                        d.persist(&m.vault, &dek_n)?;
+                    }
                     // Отметку «Vault изменился» ставим только при реальном
-                    // приросте: persist_vault переписывает шифротекст
-                    // всегда, и без этого условия каждый git-синк объявлял
-                    // бы резервы отставшими на пустом месте.
+                    // приросте, иначе синк объявлял бы резервы отставшими
+                    // на пустом месте.
                     if m.took_theirs > 0 {
                         backups_stamp_vault();
                     }
@@ -4494,36 +4596,12 @@ impl Daemon {
                     (None, v, 0, Vec::new())
                 }
             };
-            let applied = match &rb {
-                Some(b) => crate::bundle::apply(
-                    b,
-                    if crate::gitsync::load().map(|c| c.settings).unwrap_or(true) {
-                        crate::bundle::Settings::Shared
-                    } else {
-                        crate::bundle::Settings::No
-                    },
-                )?,
-                None => crate::bundle::Applied::default(),
-            };
-            let fresh = crate::bundle::collect(Vault {
-                schema: merged.schema,
-                records: merged.records.to_vec(),
-                graves: merged.graves.to_vec(),
-                presence_totp: merged.presence_totp.clone(),
-            })?;
-            let need_push = match &rb {
-                Some(b) => !crate::gitsync::same_content(b, &fresh),
-                None => true,
-            };
-            let out = if need_push {
-                Some(crate::bundle::encode(&fresh, &dek_n)?)
-            } else {
-                None
-            };
-            let host = rb.as_ref().map(|b| b.host.clone()).unwrap_or_default();
-            Ok((out, merged, took, conflicts, applied, host))
+            rest(rb, merged, took, conflicts)
         };
-        let first = match crate::device::with_verified(work) {
+        let first = match match quiet {
+            Some((rb, merged, conflicts)) => rest(rb, merged, 0, conflicts),
+            None => crate::device::with_verified(work),
+        } {
             Ok(x) => Ok(x),
             Err(e0) if by_hand => match prompt_secret(
                 t2("Связь с ключом прервалась: подтвердите PIN",
@@ -4539,6 +4617,16 @@ impl Daemon {
             Ok(x) => x,
             Err(e) => return json!({"ok": false, "error": format!("{e:#}")}),
         };
+        // В память сессии — сразу и СЛИЯНИЕМ, а не заменой. Отправка ниже
+        // идёт секунды, и правка, сделанная за это время, раньше исчезала из
+        // памяти (на ключе оставалась) и ждала следующей сверки с ключом.
+        if !was_quiet {
+            SYNC_FULL_AT.store(Self::now_secs(), std::sync::atomic::Ordering::Relaxed);
+            if let State::Unlocked { vault, .. } = &mut *self.state.lock().unwrap() {
+                let now = Vault::merge(vault, &merged).vault;
+                *vault = now;
+            }
+        }
         let pushed = out.is_some();
         if let Some(bytes) = out {
             if let Err(e) = crate::gitsync::publish(&bytes, tok) {
@@ -4551,9 +4639,6 @@ impl Daemon {
             crate::bundle::remember_settings_base();
         }
         let records = merged.records.len();
-        if let State::Unlocked { vault, .. } = &mut *self.state.lock().unwrap() {
-            *vault = merged;
-        }
         let names: Vec<String> = conflicts.iter().map(|(n, _)| n.clone()).collect();
         if !conflicts.is_empty() {
             let from = format!("git:{from_host}");
@@ -12743,6 +12828,73 @@ pub(crate) fn change_text(field: &str, old: &str, new: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Сверка без ключа: чужого нового нет — ключ не трогаем, даже если
+    /// своя правка ждёт отправки; приехало новое — только через ключ.
+    #[test]
+    fn sverka_bez_klyucha_poka_menyat_nechego() {
+        use crate::vault::{Record, Vault};
+        let dek = [7u8; 32];
+        let rec = |name: &str, changed: u64| {
+            let mut r = Record::default();
+            (r.name, r.secret, r.changed) = (name.into(), format!("s-{name}-{changed}"), changed);
+            r
+        };
+        let vault = |records: Vec<Record>| Vault { schema: 3, records, graves: vec![], presence_totp: None };
+        let remote = |v: Vault| crate::bundle::encode(
+            &crate::bundle::Bundle { vault: v, ..serde_json::from_value(serde_json::json!({
+                "created": 1, "host": "other", "vault": {"records": []},
+                "playbooks": [], "runs": [], "settings": null})).unwrap() }, &dek).unwrap();
+        let both = || vault(vec![rec("a", 10), rec("b", 20)]);
+        // Одно и то же — без ключа.
+        let r = remote(both());
+        let (b, m, c) = super::sync_quiet(both(), Some(&r), &dek).expect("без ключа");
+        assert!(b.is_some() && m.same(&both()) && c.is_empty());
+        // Наша правка новее и ещё не отправлена — тоже без ключа.
+        let ours = || vault(vec![rec("a", 30), rec("b", 20), rec("c", 5)]);
+        let (_, m, _) = super::sync_quiet(ours(), Some(&r), &dek).expect("без ключа");
+        assert!(m.same(&ours()));
+        // Приехала новая запись или свежая правка — нужна запись на ключ.
+        assert!(super::sync_quiet(vault(vec![rec("a", 10)]), Some(&r), &dek).is_none());
+        assert!(super::sync_quiet(vault(vec![rec("a", 10), rec("b", 19)]), Some(&r), &dek).is_none());
+        // Чужое удаление — тоже изменение.
+        let mut gone = both();
+        assert!(gone.bury("b", now()));
+        assert!(super::sync_quiet(both(), Some(&remote(gone)), &dek).is_none());
+        // Равная ревизия, разное содержимое — вопрос человеку, ключ ни при чём.
+        let mut other = both();
+        other.records[0].secret = "иначе".into();
+        let (_, m, c) = super::sync_quiet(both(), Some(&remote(other)), &dek).expect("без ключа");
+        assert!(m.same(&both()) && c.len() == 1);
+        // Пустой репозиторий — есть что отправить; чужой ключ — на полный путь.
+        assert!(super::sync_quiet(both(), None, &dek).is_some());
+        assert!(super::sync_quiet(both(), Some(&r), &[8u8; 32]).is_none());
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    /// `status` спрашивают раз в секунду — заголовок с ключа читаем раз в
+    /// минуту, а после записи заголовка или смены набора ключей сразу.
+    #[test]
+    fn zagolovok_ne_chitaem_na_kazhdyy_status() {
+        use crate::wrap::Curve;
+        use std::cell::Cell;
+        let n = Cell::new(0);
+        let ask = |readers| super::wrap_seen(readers, || { n.set(n.get() + 1); Some(Curve::P384) });
+        for _ in 0..50 {
+            assert!(ask(9001) == Some(Curve::P384));
+        }
+        // Не «ровно раз»: соседний тест мог сбросить память о заголовке.
+        let first = n.get();
+        assert!((1..10).contains(&first), "{first}");
+        ask(9002);
+        assert_eq!(n.get(), first + 1);
+        crate::vault::header_changed();
+        ask(9002);
+        assert_eq!(n.get(), first + 2);
+    }
+
     /// Доступ после перезапуска клиента (aibind.rs) — на настоящем списке
     /// доступов службы: кто получает молча, кому вопрос, кому ничего.
     #[test]

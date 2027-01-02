@@ -510,7 +510,41 @@ fn one() -> u32 {
     1
 }
 
+/// Сколько раз служба писала заголовок на железку. Кто держит в памяти
+/// прочитанное из заголовка, по этому числу видит, что оно устарело.
+static HEADER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn header_gen() -> u64 {
+    HEADER_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn header_changed() {
+    HEADER_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Vault {
+    /// Полная копия. Не `Clone`: копия секретов в памяти должна быть видна
+    /// в коде словом, а не случаться сама.
+    pub fn copy(&self) -> Vault {
+        Vault {
+            schema: self.schema,
+            records: self.records.to_vec(),
+            graves: self.graves.to_vec(),
+            presence_totp: self.presence_totp.clone(),
+        }
+    }
+
+    /// Совпадает ли содержимое до последнего байта. По нему решается,
+    /// нужна ли запись на ключ: память ключа изнашивается записью, и
+    /// класть туда то же самое незачем.
+    pub fn same(&self, other: &Vault) -> bool {
+        let bytes = |v: &Vault| serde_json::to_vec(v).ok().map(zeroize::Zeroizing::new);
+        match (bytes(self), bytes(other)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// Удалить запись с надгробием: слияние разнесёт удаление по копиям.
     /// Возвращает false, если записи не было.
     pub fn bury(&mut self, name: &str, now: u64) -> bool {
@@ -863,6 +897,7 @@ pub fn rollback(yk: &mut YubiKey) -> Result<()> {
         bail!("{}", t2("журнал отката пуст", "the rollback log is empty"));
     };
     let mut h = header.clone();
+    header_changed();
     yk.save_object(OBJ_HEADER, &mut h)
         .context(t2("восстановление заголовка (аутентифицирован ли mgmt-ключ?)", "restoring the header (is the mgmt key authenticated?)"))?;
     for (i, ch) in chunks.iter().enumerate() {
@@ -910,6 +945,7 @@ pub fn write_blob(yk: &mut YubiKey, blob: &[u8], h: &Header) -> Result<usize> {
     // карты, и обрыв между ними оставил бы Vault нечитаемым. Журнал
     // снимается только после успеха.
     save_rollback(yk)?;
+    header_changed();
 
     let mut header = encode_header(chunks.len() as u8, h);
     yk.save_object(OBJ_HEADER, &mut header)

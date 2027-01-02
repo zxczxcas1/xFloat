@@ -97,6 +97,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.67" date="2027-01-02">
+      <description>
+        <p>The key no longer blinks when nothing happens: sync leaves it alone until the vault changes and never rewrites the same data; every ECDSA SSH key can be imported.</p>
+      </description>
+    </release>
     <release version="0.4.66" date="2027-01-01">
       <description>
         <p>The bundled Firefox extension is 0.4.8, signed by Mozilla; it works the same as 0.4.7.</p>

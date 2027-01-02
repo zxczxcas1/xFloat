@@ -171,6 +171,7 @@ pub fn set_current(k: Kind) {
 /// иначе, сменив железку, человек оставил бы позади живую сессию с
 /// прежней — то есть замок был бы наполовину декорацией.
 pub fn forget() {
+    crate::vault::header_changed();
     *slot() = None;
     crate::card::forget();
     crate::rtcard::forget();
